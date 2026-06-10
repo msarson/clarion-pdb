@@ -244,16 +244,22 @@ The spike emitter **cannot make lines or procedures resolve** in a debugger/symb
 
 **Tests:** `tests/test_pipeline.py` — **6/6 green** (readers; e2e publics PDB + RSDS + symbolize; e2e lines-in-PDB via `dump -l`; the IR contract). `README.md` orients the project.
 
-### Phase 1 = COMPLETE. Phase 2 = production back-end.
+### ✅✅ Phase 2 WORKING — functions AND source lines resolve.
 
-scoop's LLVM is **tools-only** (no PDB libs/headers — verified). The `PDBFileBuilder` path needs LLVM dev libraries; on Windows the reliable source is a `vcpkg` build (heavy/one-time — not auto-started). Decision (delegated by user) is locked to `PDBFileBuilder`.
+- **LLVM dev libs:** built via vcpkg → `F:\vcpkg\installed\x64-windows` (**LLVM 18.1.6**, 59-min one-time build).
+- **C++ emitter built & working:** `src/backend/pdb_emit.cpp` (`clarion-pdb-emit.exe`) reads `ir.json` and writes a real PDB via `PDBFileBuilder`/`DbiStreamBuilder`/`GSIStreamBuilder`, emitting **1472 DBI section contributions** — the piece `yaml2pdb` could not.
+- **Verified on the real win32 EXE:** RSDS-patched `TestDashboard.exe`, then `llvm-symbolizer` resolves **both** functions and **source lines** — `0x443FC8 → StringTheory.clw:161`, `0x444060 → :165`, `0x443FE4 → :163`. (PDB `MachineType=x86`; emitter tool is x64.)
+- **Build:** `cmake -S src/backend -B build/backend -DCMAKE_TOOLCHAIN_FILE=F:/vcpkg/scripts/buildsystems/vcpkg.cmake` then `cmake --build … --config Release`.
 
-**Next (phase 2):**
-1. **Get LLVM dev libs** (deliberate, heavy): `…\VC\vcpkg\vcpkg.exe install llvm:x64-windows`.
-2. **Write the C++ emitter** (`src/backend/`) — LLD pattern: read `ir.json` → `TpiStreamBuilder`/`DbiStreamBuilder` (with **section contributions** from the module proc/line ranges) / `GSIStreamBuilder` (publics) / `PDBFileBuilder`. The emitter exe can be x64 (PDB content is target-agnostic).
-3. **Re-run symbolize tests** — expect lines + procs to resolve (the contributions close the gap).
-4. **v2 types** — `0xD3` decoder → `LF_*` (the writer can now carry TPI with correct hashes via `TypeTableBuilder`).
-5. **Extend line coverage** (other modules' line streams); package as the single self-contained exe (friction tenet).
+**Key fixes vs the scaffold (LLVM 18 API + the real bug):**
+- **Reserve `kSpecialStreamCount` MSF streams** after `initialize()` (`getMsfBuilder().addStream(0)` ×5) — the missing step that caused `commit()` "stream too short". Found by diffing against LLVM 18.1.6's own `yaml2pdb` source.
+- Publics via `addPublicSymbols(vector<BulkPublic>)`; source files via `DbiStreamBuilder::addModuleSourceFile`; lines/checksums via a shared `DebugStringTableSubsection` + `getStringTableBuilder().setStrings(...)`.
+
+**Remaining (polish, not blockers):**
+1. **v2 types** — `0xD3` decoder → `LF_*` via `TypeTableBuilder` (the writer carries TPI now).
+2. **Extend line coverage** — only 8 modules have lines so far (LT1); locate the other modules' line data.
+3. **GUID handling** — make the emitter's RSDS GUID a flag / derive per-build (currently fixed, matches `rsds_patch` default).
+4. **Package** as a single self-contained exe (friction tenet); wire `ir.py` → emitter → `rsds_patch` into one `clarion-pdb <exe>` command + add an e2e test that asserts line *resolution* (not just data).
 
 ---
 *Living document — updated as research lands and stages complete.*
