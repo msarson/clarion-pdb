@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+
+# scratch / generated spike artifacts (regenerable)
+tests/spike/
+*.ir.json
+
+# build outputs
+build/
+out/
+*.pdb
+*.exe
+*.obj
+*.ilk
+*.lib
+*.exp
+
+# editor
+.vs/
+.vscode/

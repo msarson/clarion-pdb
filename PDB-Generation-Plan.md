@@ -1,0 +1,259 @@
+# Clarion → Microsoft PDB Generator — Plan
+
+**Project:** `clarion-pdb`
+**Goal:** Produce valid Microsoft PDB files for Clarion-built binaries so they can be debugged and post-mortem-analysed with the standard Windows toolchain (WinDbg + Time-Travel Debugging, Visual Studio, VS Code, x64dbg, Ghidra/IDA, WPA/ETW symbolication, `!analyze` on crash dumps).
+**Status:** Plan complete; back-end and record mapping decided. Research captured in `docs/research/` (both threads done — see the provenance caveats; a live verification pass against the actual LLVM build + `cvinfo.h` is the first coding-phase task). Ready to start the v1 spike.
+**Background:** see `docs/TestDashboard-DebugInfo-Analysis.md` — the full reverse-engineering of Clarion's debug info (`TSWD` blob in the EXE; OMF `0xD3`/`0xCB`/`LINNUM32`/`PUBDEF32` records in `.obj`; the type-token vocabulary; member offsets; methods; VMT/VMTP/TYPE).
+
+---
+
+## 1. Objective and scope
+
+- **In scope:** 32-bit (PE32 / x86) Clarion executables and DLLs built with the TopSpeed toolchain, where matching `.obj` files and/or the EXE `TSWD` blob are available. Emit a `.pdb` plus, if needed, a patched debug directory so the OS symbol loader finds it.
+- **Out of scope (initially):** x64 (verify whether modern Clarion targets it), edit-and-continue, optimised-frame edge cases, source-server/symbol-server packaging (later).
+- **Definition of done (MVP):** WinDbg/VS loads the PDB for `TestDashboard.exe`, resolves function names in call stacks, and steps by Clarion source line.
+
+- **Design tenet — low friction for end users.** The shipped tool must be effectively **dependency-free for the Clarion developer** using it — ideally a **single self-contained executable** (e.g. `clarion-pdb.exe input.exe → input.pdb`). Heavy dependencies (LLVM) are *our* build-time concern and must be **statically linked / bundled at our build time**, never required on the user's machine. This is a deciding factor:
+  - **Favours** static-linking LLVM `PDBFileBuilder` into one exe (user installs nothing).
+  - **Argues against** the `mspdb*.dll` route (would force VS / redistributable DLLs onto every user) and against a runtime that needs Python/LLVM present.
+  - The C#/Python decoder + C++ emitter split is fine *internally*, but the deliverable should be packaged as a single native exe (or a .NET single-file self-contained publish that bundles the native emitter). Confirm packaging form with the user before v2.
+
+## 2. Source-data decision: prefer the OMF objects over the `TSWD` blob
+
+Two equivalent sources exist (analysis §6.4). **Drive the converter from the per-module OMF `.obj` files**, not the linked `TSWD` blob:
+
+| Aspect | OMF `.obj` (preferred) | `TSWD` blob (fallback) |
+|---|---|---|
+| Publics | `PUBDEF32` — standard OMF | proprietary symbol stream |
+| Line numbers | `LINNUM32` — standard OMF | proprietary line tables |
+| Types/members/methods | `0xD3` COMENT records (local offsets) | proprietary, relocated |
+| Offsets | local, un-relocated (simpler) | already linked (need RVA math) |
+| Parsing | half is standard OMF | fully bespoke |
+
+The objects give standard OMF for the two hardest-to-fake streams (lines, publics) and local offsets that are easier to reason about. The linker MAP supplies segment→RVA so we can relocate to final addresses. Keep a `TSWD` reader as a secondary path for binaries shipped without objects.
+
+> **Relocation:** OMF offsets are segment-relative; the final PDB needs image RVAs. Use the linker `.MAP` (segment base addresses, already parsed in the analysis) — or parse `FIXUPP32` + segment placement — to map `(segment, offset) → RVA`. The MAP route is simplest for v1.
+
+## 3. Emission strategy — DECIDED (see `docs/research/pdb-emission-toolchain.md`)
+
+The hard part is *writing* a valid PDB; we will not implement the MSF/TPI container by hand. Research outcome (provenance caveat: the toolchain findings came from model training knowledge, not live verification — **do a quick live check of the actual LLVM build's capabilities before committing**):
+
+- **`yaml2pdb`** → fine for a throwaway spike; built on the same `PDBFileBuilder` as LLD, but tedious to hand-author correct type indices/TPI hashes. **Prototype only.**
+- **LLVM `PDBFileBuilder` C++ libraries** → the production path used by LLD, clang-cl, Rust, Zig. `lld/COFF/PDB.cpp` is a near-complete worked example. **← chosen back-end.**
+- **cv2pdb / `mspdb140.dll`** → Windows-only, fragile, undocumented MS interface; only worth it as a fast Windows-only shortcut. **Rejected** (proprietary-DLL dependency, no cross-platform).
+- **DIA SDK** → read-only. Not applicable.
+
+**Decision:**
+- **Back-end = LLVM 18.1.x `PDBFileBuilder`** (pinned static lib; LLVM APIs churn across majors so we pin).
+- **Hybrid split:** keep the Clarion decoder + Clarion Debug Model in **C#/Python**; serialize the CodeView IR to a small **intermediate format (JSON/binary)**; a thin **C++ emitter** drives `PDBFileBuilder`/`TypeTableBuilder`. This avoids rewriting the decoder and matches the LLD/Rust/Zig pattern.
+- **Spike first:** v1 may be proven via `yaml2pdb` (Python front-end, since the analysis prototypes are Python) purely to validate the data model end-to-end in WinDbg, then the same CodeView IR is wired to the C++ `PDBFileBuilder` emitter for production.
+
+The **CodeView IR stays back-end-agnostic**, so the yaml2pdb spike and the LLVM-libs production emitter consume the same IR.
+
+**Carry-over risks into §10:** (R1) TPI hash-stream correctness — always build types via `TypeTableBuilder`, never hand-roll TPI binary; (R2) section-contribution accuracy must exactly match the linked PE; (R8) LLVM API churn — pin 18.1.x.
+
+## 4. Architecture
+
+```
+                ┌────────────────────────────────────────────────────┐
+                │                 clarion-pdb converter                │
+                │                                                      │
+  .obj (OMF) ──▶│  OMF reader ─┐                                       │
+  .MAP        ──▶│  MAP reader ─┼─▶  Clarion Debug Model (CDM)         │
+  (.exe TSWD) ··▶│  TSWD reader ┘     • modules, source files          │
+                │                      • publics  • line maps           │
+                │                      • types (tokens→CDM types)       │
+                │                      • structs/members(+offsets)      │
+                │                      • procs(+frame offsets, locals)  │
+                │                      • classes/methods/vtables        │
+                │                                                      │
+                │   CDM ─▶ CodeView IR builder ─▶ [ back-end ]          │
+                │                                   • yaml2pdb (v1)     │
+                │                                   • LLVM libs (v2+)   │
+                └────────────────────────────────────────────────────┘
+                                          │
+                                          ▼
+                                   TestDashboard.pdb
+                       (+ optional: patch PE debug dir / RSDS GUID)
+```
+
+Components:
+- **OMF reader** — record walker (THEADR, LNAMES, SEGDEF32, GRPDEF, PUBDEF32, EXTDEF, LEDATA32, FIXUPP32, **LINNUM32**, **COMENT** incl. `0xD3/0xCB/0xC5`). Most already prototyped in the analysis scripts.
+- **`0xD3` decoder** — the per-module type/member/method grammar (`06 <token> <size>`, `0c <offset> <name>`, method records). Reuse the token table (analysis §5.6).
+- **MAP reader** — segment→RVA + by-address publics (already prototyped).
+- **Clarion Debug Model (CDM)** — language-neutral IR of everything.
+- **CodeView IR builder** — CDM → CodeView records, applying the type-mapping table (§6 below).
+- **Back-end** — YAML serializer (v1) or LLVM `PDBFileBuilder` (v2+).
+- **PE patcher** (optional) — ensure the EXE's debug directory has an `RSDS` entry with a GUID/age matching the PDB so the loader binds it. (Clarion's PE currently has no RSDS — analysis §3.4.)
+
+## 5. Staged roadmap
+
+Each stage is independently shippable and testable.
+
+**v1 — Publics + Lines (symbolized stacks + source stepping).**
+- OMF `PUBDEF32` → `S_PUB32`; `LINNUM32` + `0xCB` source files → `DEBUG_S_LINES`/`DEBUG_S_FILECHKSMS`.
+- Section contributions + RSDS binding.
+- *Validate:* `llvm-pdbutil dump`/`cvdump` clean; WinDbg shows names in `k` and steps by line on `TestDashboard.exe`.
+
+**v2 — Global data + structure types.**
+- `0xD3` types → `LF_STRUCTURE`/`LF_FIELDLIST`/`LF_MEMBER` (byte offsets we already verified); globals → `S_GDATA32` typed.
+- Exotic types per §6.
+- *Validate:* `dt`-style inspection of a global `GROUP`/`QUEUE` shows correct members at correct offsets.
+
+**v3 — Procedures + locals.**
+- `S_GPROC32`/`S_LPROC32` + `S_FRAMEPROC`; locals via bp-relative records (`S_BPREL32` or `S_LOCAL`+defrange — choice from research). Frame offsets already observed in `0xD3` (e.g. `SELF` at fp-4).
+- *Validate:* locals visible with correct values at a breakpoint.
+
+**v4 — Classes / methods / VMT.**
+- `LF_CLASS` + `LF_METHODLIST`/`LF_ONEMETHOD`/`LF_MFUNCTION`; vtable shape from VMT slot order (analysis §5.8); base classes/interfaces from VMTP$ + mangling → `LF_BCLASS`.
+- *Validate:* virtual call stacks resolve to the right overrides; class layout matches.
+
+**v5 — Polish.**
+- NatVis pack for Clarion-idiomatic display (packed DECIMAL, CSTRING/PSTRING, QUEUE/GROUP, DATE/TIME pictures) — gives the "native Clarion debugger" feel inside VS/WinDbg without writing a debugger.
+- Demangling of `@F<n><CLASS><params>` to readable signatures.
+- Batch tool / build-step integration; optional symbol-server layout.
+
+## 6. Clarion → CodeView record mapping — FINALIZED
+
+Full record reference: **`docs/research/codeview-record-mapping.md`** (enum/flag values flagged for byte-level verification against `cvinfo.h`/LLVM headers before coding). Primitive mapping (analysis §5.6 / §7):
+
+| Clarion (token) | CodeView |
+|---|---|
+| BYTE 0x12/1 | `T_UCHAR` |
+| SHORT 0x11/2 · USHORT 0x12/2 | `T_INT2` · `T_UINT2` |
+| LONG/SIGNED 0x11/4 · ULONG 0x12/4 | `T_INT4` · `T_UINT4` |
+| SREAL 0x13/4 · REAL 0x13/8 | `T_REAL32` · `T_REAL64` |
+| STRING(n) 0x18 | `LF_ARRAY` of `T_RCHAR`×n |
+| CSTRING/PSTRING(n) 0x18 | `LF_ARRAY`×n (sub-semantic via NatVis) |
+| GROUP/QUEUE 0x08 | `LF_STRUCTURE` + `LF_FIELDLIST` |
+| `&` reference 0x16 | `LF_POINTER` |
+| DECIMAL 0x23 / PDECIMAL 0x24 | synthetic packed-BCD `LF_STRUCTURE` (size+scale) + NatVis |
+| BFLOAT4/8 0x25 | synthetic struct or nearest real + NatVis |
+| DATE/TIME 0x12/4 | `T_UINT4` (+ NatVis formatter) |
+
+**Exotic types (decided):**
+- **DECIMAL/PDECIMAL** → one synthetic `LF_STRUCTURE` per (size,scale), `_data: u8[size]` member; NatVis pretty-print.
+- **BFLOAT4/8 (MBF)** → `LF_STRUCTURE __mbf32/__mbf64` with `_data: u8[4|8]`; NatVis.
+- **STRING/CSTRING/PSTRING(n)** → `LF_ARRAY(T_UCHAR, n)` (optionally name-wrapped); NatVis distinguishes CSTRING/PSTRING display.
+- **`&` reference** → `LF_POINTER(target)`; ANY/untyped → `T_32PVOID`.
+
+**Per-stage record set** (detail in the reference):
+- **v1** publics+lines: DBI section-contribs + module entry; `S_PUB32`; `DEBUG_S_STRINGTABLE`→`FILECHKSMS`→`LINES`. TPI/IPI empty.
+- **v2** +types: TPI `LF_ARRAY`,`LF_FIELDLIST`,`LF_STRUCTURE`(fwdref+complete),`LF_POINTER`; `S_GDATA32`/`S_LDATA32`.
+- **v3** +procs/locals: TPI `LF_ARGLIST`,`LF_PROCEDURE`; `S_GPROC32`/`S_LPROC32`,`S_FRAMEPROC`,`S_BPREL32`,`S_END`. (Start with `S_BPREL32`; defer `S_LOCAL`+defrange.)
+- **v4** +classes/vtables: TPI `LF_VTSHAPE`,`LF_MFUNCTION`,`LF_METHODLIST`, extended `LF_FIELDLIST`(`LF_VFUNCTAB`/`LF_BCLASS`/`LF_ONEMETHOD`),`LF_CLASS`. Virtual slot order from the decoded VMT (analysis §5.8) → `LF_VTSHAPE` + `LF_ONEMETHOD.vbaseoff`.
+
+**Hard rules to honour in the IR builder:** TPI index N references only `<N` (+ built-in `T_*`); use forward-refs for recursion; `LF_FIELDLIST` before its struct, `LF_ARGLIST` before its proc, `LF_VTSHAPE` before its class; module symbols ordered `S_GPROC32→S_FRAMEPROC→locals→S_END` with `pEnd` back-patched; at least one section contribution per code section; build TPI hashes via LLVM `TypeTableBuilder` (never hand-roll).
+
+## 7. Validation & test strategy
+
+- **Structural:** `llvm-pdbutil dump --all` and Microsoft `cvdump` must parse the PDB without error; compare emitted records against a reference MSVC PDB of a toy program.
+- **Functional (the real bar):** scripted WinDbg (`cdb -c`) sessions over `TestDashboard.exe`: resolve a known method address → name; set a source-line breakpoint; dump a global GROUP; walk a call stack through an ABC virtual call.
+- **Golden oracle:** we have ground truth — the source (`TestDashboard001.clw`), the MAP, and the decoded model — so every emitted symbol/offset is checkable.
+- **Regression corpus:** start with `TestDashboard`; add the calibration GROUP build (`zzCal`) which exercises every primitive type.
+
+## 8. Tooling and language
+
+- **Front-end (OMF/TSWD/MAP readers + CDM + CodeView IR):** language-flexible if v1 uses `yaml2pdb`. Candidates: **C#** (fits the user's existing .NET/Clarion tooling in this repo; good for a build-step/IDE add-in later) or **Python** (fastest to prototype; the analysis scripts are already Python). **Recommendation: prototype in Python, port the keeper to C#** for IDE integration — unless research shows we must link LLVM C++ libs, in which case a thin C++ back-end behind a C#/Python front-end.
+- **Back-end:** `llvm-pdbutil` (ship the binary) for v1; LLVM `DebugInfo` C++ as needed.
+- **Decision gate:** §3 research result picks the back-end before v1 coding starts.
+
+## 9. Repo layout (proposed)
+
+```
+clarion-pdb/
+  docs/
+    TestDashboard-DebugInfo-Analysis.md   ← the reverse-engineering reference
+    PDB-Generation-Plan.md                ← this file
+    research/                             ← agent findings land here
+  src/
+    omf/        OMF + 0xD3 reader
+    map/        linker MAP reader
+    tswd/       (fallback) TSWD blob reader
+    cdm/        Clarion Debug Model
+    codeview/   CDM → CodeView IR
+    backend/    yaml2pdb / llvm emitters
+    pe/         debug-directory / RSDS patcher
+  tools/        llvm-pdbutil, cvdump (or references)
+  tests/        golden corpus + WinDbg scripts
+  samples/      TestDashboard objects/exe/map (copies or links)
+```
+
+## 10. Risks and open questions
+
+| # | Risk / question | Mitigation / who answers |
+|---|---|---|
+| R1 | TPI **hash-stream** correctness — wrong hashes silently break type resolution | always build types via LLVM `TypeTableBuilder`; never hand-roll TPI binary |
+| R2 | Section-contribution accuracy — DBI `(module,section,offset,length)` must exactly match the linked PE or line stepping mis-lands | parse PE section table; validate in v1 |
+| R8 | LLVM PDB builder API churn across majors | pin LLVM **18.1.x** static lib; don't rely on machine-installed LLVM |
+| R9 | Toolchain findings were training-knowledge, not live-verified | quick spike to confirm actual LLVM build supports the needed records before committing |
+| R3 | Clarion calling convention / ABC virtual dispatch in stack unwinding | publics+`S_FRAMEPROC` usually enough; test in v1/v4 |
+| R4 | Local-variable scoping & live ranges in optimised code | start with `S_BPREL32` whole-proc scope; refine later |
+| R5 | Exotic types (BCD, MBF, fixed strings) have no native CV type | synthetic structs + NatVis (lossy-but-usable) |
+| R6 | x64 Clarion targets? | confirm; plan currently x86-only |
+| R7 | RSDS/GUID binding — patch PE vs `.symbol add` manual load | v1 supports manual load; add PE patch as polish |
+
+## 11. Immediate next steps
+
+1. ✅ Research captured (`docs/research/pdb-emission-toolchain.md`, `docs/research/codeview-record-mapping.md`); back-end locked (§3); record mapping finalized (§6).
+2. **Live verification pass** — confirm the actual LLVM build / `llvm-pdbutil` version and the exact `cvinfo.h` enum/flag/struct values for the v1 record set (the research is training-knowledge; addresses R1/R9). Smallest possible: round-trip a tiny MSVC PDB via `pdb2yaml`/`yaml2pdb` and diff.
+3. **Promote prototypes to reusable code** — turn the analysis Python OMF walker + `0xD3` decoder + MAP reader into the `src/omf`, `src/map` modules feeding the Clarion Debug Model.
+4. **v1 spike:** emit a **publics-only** PDB for `TestDashboard.exe` via `yaml2pdb`, load in WinDbg, confirm `k` resolves method names → smallest end-to-end proof.
+5. **Add lines** (`DEBUG_S_*`) → first genuinely useful PDB (source stepping); then wire the same CodeView IR to the C++ `PDBFileBuilder` emitter for production.
+
+---
+
+## 12. Progress log
+
+**Toolchain (installed):**
+- LLVM via scoop (user-scope, no admin): `~\scoop\apps\llvm\current\bin` — provides `llvm-pdbutil`, `lld-link`, `clang-cl`, `llvm-readobj` (74 tools). *(scoop only shims a few bins; call these by full path.)*
+- VS 2026 Community already present: MSVC `cl.exe`/`link.exe`, bundled **vcpkg** (`VC\vcpkg`) for the future LLVM-libs build, DIA SDK.
+
+**Pipeline de-risked (R1/R9 cleared for emission):** `clang-cl /Z7` → `lld-link /debug` → valid PDB that `llvm-pdbutil` reads back (Has Debug/Types/Publics). The exact `yaml2pdb` schema captured at `tests/spike/hello.pdb.yaml` (our generation target). Notes: `MachineType` for x86 = `x86`; line-dump flag = `-l`.
+
+**✅ v1a DONE — publics PDB for the real binary.** `tests/gen_publics_pdb.py` (using `src/pe/pe_sections.py` + `src/map/map_reader.py`) emits `testdashboard.pub.yaml`; `yaml2pdb` → **`TestDashboard.pdb`, 1645 publics** (1472 code + 173 data). Addresses verified byte-exact: `VIEWHISTORY@F10ERRORCLASS`→seg1:5812 (VA 0x4026B4), `VMT$ERRORCLASS`→seg2:7932 (VA 0x48BEFC, data).
+
+**Code written (front-end, validated against real artifacts):**
+- `src/omf/omf_reader.py` — OMF record walker (histogram/COMENT classes match analysis §6 exactly).
+- `src/pe/pe_sections.py` — PE32 sections + RVA→(seg,off).
+- `src/map/map_reader.py` — linker MAP (by-address publics + segment table).
+- `tests/gen_publics_pdb.py` — v1a generator.
+
+**✅ RSDS binding DONE — debugger resolves our symbols.** `src/pe/rsds_patch.py` writes a CodeView/RSDS `IMAGE_DEBUG_DIRECTORY` entry (GUID/age matching the PDB, `PDBFileName=TestDashboard.pdb`) into the `.cwdebug` slack of a copy of the EXE, **preserving** the original TSWD entry. `llvm-readobj` shows both entries; **`llvm-symbolizer` follows RSDS→PDB and resolves correctly**: `0x4026B4 → VIEWHISTORY@F10ERRORCLASS`, `0x4047D8 → DESTRUCT@F10ERRORCLASS`. This is the live binding proof (same RSDS→PDB path WinDbg/VS use; `cdb` isn't installed).
+
+**v1a limitation (expected, motivates v3):** publics resolve **exactly**; *procedure-local* methods (e.g. `INIT@F10THISWINDOW`, which is in the TSWD but **not** a MAP public) resolve to the nearest preceding public (`0x483844 → CONSTRUCT@F10TSYSSTRING+0xFF8`). Fix = emit `S_GPROC32` per procedure from the decoded TSWD/OMF method records (which *do* include locals), giving precise ranges.
+
+**✅ v1b (partial) — source lines extracted, relocated, and correct in the PDB.** `src/tswd/tswd_lines.py` decodes the TSWD line table (dir[4], `[line:u16][RVA:u32]`, **already relocated** — solves the OMF problem that per-proc `_TEXT` segments have no public anchor). `tests/gen_lines_pdb.py` attributes each entry to a source file by **RVA → MAP code-segment → .clw**, and emits `!Lines`. `llvm-pdbutil dump -l` confirms correct `(file, line, addr)` — e.g. **`StringTheory.clw` line 161 → `0001:00042FC8`** (1540 entries). Recipe for `!Lines`: `!FileChecksums` (`Kind: None`, `Checksum: ''`) before `!Lines`, with `Columns: []` and a `Modi` block. (Earlier `yaml2pdb` line crash = resolved.)
+
+**Findings / limits (v1b):**
+- **LT2** (dir[5]) is **not** a line table (decodes to garbage RVAs); only dir[4] (LT1, 3411 entries, 8 modules) is used. Full line coverage for all 36 source files needs locating the other modules' line data (more TSWD RE).
+- File attribution is **RVA→module** (no file field in the table); correct where a `_TEXT` segment maps to a `.clw`, approximate for multi-source modules.
+- **Key coupling:** the lines are correct *in* the PDB but `llvm-symbolizer` returns `??:0:0` for them — because **yaml2pdb derives the address→module association from `S_GPROC32` records**, and our modules have `Records: []`. A known-good reference PDB resolves lines and its modules carry `S_GPROC32`. **⇒ v1b line *resolution* is unlocked by v3 (procedures); do v3 next, not v2.**
+
+**✅ v3 data — procedures emitted.** `tests/gen_full_pdb.py` emits publics + per-module `S_GPROC32` (procs grouped into modules by address→segment→.clw, sized by gap-to-next) + lines. **1472 `S_GPROC32` records** land correctly in the PDB (verified `dump --symbols`), with correct names incl. interface impls (`KILL_@_WINDOWCOMPONENT_@_HISTHANDLERCLASS`).
+
+### 🔑 DECISIVE FINDING — the `yaml2pdb` spike has hit its ceiling
+The spike emitter **cannot make lines or procedures resolve** in a debugger/symbolizer, because it cannot emit the DBI **section-contributions** substream:
+- Round-tripping a *known-good* lld PDB through `pdb2yaml → yaml2pdb` **breaks** its line resolution (`fa` still resolves, `aa.c:1` → `??:0:0`). So it's a `yaml2pdb` limitation, not our data.
+- `SectionContributions` is an **unknown key** in the `yaml2pdb` DbiStream schema (probed → parser error). There is no way to supply them.
+- Publics still resolve (they go through the GSI hash, which needs no contributions) — which is why v1a worked.
+
+**Conclusion:** all our CodeView *data* (publics, 1472 procs, 3411 lines) is correct and lands in the PDB (proven via `dump`/`dump -l`). Getting it to **resolve** requires the DBI section contributions, which only a real PDB writer builds. This is exactly the planned trigger to move off the spike onto the **LLVM `PDBFileBuilder`** back-end (§3) — it builds section contributions automatically (as lld does).
+
+**✅ CodeView IR contract formalized.** `src/cdm/ir.py` emits the emitter-agnostic JSON the C++ back-end will consume (`{machine, image_base, sections, publics, modules:[{file, procs, lines}]}`, all section-relative). For `TestDashboard`: 7 sections, 1645 publics, 30 modules, 1472 procs, 3411 lines. This decouples the (done, Python) front-end from the (phase-2, C++) back-end.
+
+**Tests:** `tests/test_pipeline.py` — **6/6 green** (readers; e2e publics PDB + RSDS + symbolize; e2e lines-in-PDB via `dump -l`; the IR contract). `README.md` orients the project.
+
+### Phase 1 = COMPLETE. Phase 2 = production back-end.
+
+scoop's LLVM is **tools-only** (no PDB libs/headers — verified). The `PDBFileBuilder` path needs LLVM dev libraries; on Windows the reliable source is a `vcpkg` build (heavy/one-time — not auto-started). Decision (delegated by user) is locked to `PDBFileBuilder`.
+
+**Next (phase 2):**
+1. **Get LLVM dev libs** (deliberate, heavy): `…\VC\vcpkg\vcpkg.exe install llvm:x64-windows`.
+2. **Write the C++ emitter** (`src/backend/`) — LLD pattern: read `ir.json` → `TpiStreamBuilder`/`DbiStreamBuilder` (with **section contributions** from the module proc/line ranges) / `GSIStreamBuilder` (publics) / `PDBFileBuilder`. The emitter exe can be x64 (PDB content is target-agnostic).
+3. **Re-run symbolize tests** — expect lines + procs to resolve (the contributions close the gap).
+4. **v2 types** — `0xD3` decoder → `LF_*` (the writer can now carry TPI with correct hashes via `TypeTableBuilder`).
+5. **Extend line coverage** (other modules' line streams); package as the single self-contained exe (friction tenet).
+
+---
+*Living document — updated as research lands and stages complete.*

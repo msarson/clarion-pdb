@@ -1,0 +1,237 @@
+"""
+Regression tests for the clarion-pdb front-end and the v1a publics pipeline.
+
+Dependency-free (no pytest): run with `python tests/test_pipeline.py`.
+Uses the real sample artifacts as a golden oracle (source + MAP + decoded model).
+End-to-end tests (yaml2pdb / symbolize) auto-skip if the LLVM tools are absent.
+
+Override sample/LLVM locations with env vars:
+  CLARION_PDB_SAMPLES   (dir containing TestDashboard.exe, TestDashboard.MAP, ABERROR.obj)
+  CLARION_PDB_LLVM_BIN  (dir containing llvm-pdbutil.exe etc.)
+"""
+from __future__ import annotations
+import os
+import sys
+import shutil
+import subprocess
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "src"))
+
+from omf.omf_reader import read_module           # noqa: E402
+from pe.pe_sections import read_pe                 # noqa: E402
+from map.map_reader import read_map                # noqa: E402
+from pe.rsds_patch import patch as rsds_patch      # noqa: E402
+
+sys.path.insert(0, HERE)
+from gen_publics_pdb import generate               # noqa: E402
+from gen_lines_pdb import build as build_lines      # noqa: E402
+from cdm.ir import build_ir                          # noqa: E402
+
+# ---- sample locations -------------------------------------------------------
+SAMPLES = os.environ.get(
+    "CLARION_PDB_SAMPLES",
+    r"F:/Playground/ComProjects/EasyEdge-Dashboard/TestDashboard")
+EXE = os.path.join(SAMPLES, "TestDashboard.exe")
+MAP = os.path.join(SAMPLES, "map", "debug", "TestDashboard.MAP")
+OBJ = os.path.join(SAMPLES, "obj", "debug", "ABERROR.obj")
+
+
+def find_llvm_bin():
+    env = os.environ.get("CLARION_PDB_LLVM_BIN")
+    if env and os.path.isdir(env):
+        return env
+    cand = os.path.expanduser(os.path.join("~", "scoop", "apps", "llvm", "current", "bin"))
+    if os.path.isfile(os.path.join(cand, "llvm-pdbutil.exe")):
+        return cand
+    p = shutil.which("llvm-pdbutil")
+    return os.path.dirname(p) if p else None
+
+
+LLVM = find_llvm_bin()
+
+
+def tool(name):
+    return os.path.join(LLVM, name + ".exe") if LLVM else None
+
+
+# ---- tiny test framework ----------------------------------------------------
+class Skip(Exception):
+    pass
+
+
+TESTS = []
+
+
+def test(fn):
+    TESTS.append(fn)
+    return fn
+
+
+def eq(got, want, msg=""):
+    assert got == want, f"{msg}: got {got!r}, want {want!r}"
+
+
+# ---- unit tests: front-end readers -----------------------------------------
+@test
+def test_omf_reader_aberror():
+    if not os.path.isfile(OBJ):
+        raise Skip("ABERROR.obj not found")
+    m = read_module(OBJ)
+    eq(m.name, "ABERROR.CLW", "module name")
+    eq(m.record_hist.get("LEDATA32"), 392, "LEDATA32 count")
+    eq(m.record_hist.get("SEGDEF32"), 388, "SEGDEF32 count")
+    eq(m.record_hist.get("PUBDEF32"), 177, "PUBDEF32 count")
+    eq(len(m.publics), 177, "publics parsed")
+    nlines = sum(len(l.entries) for l in m.linenums)
+    eq(nlines, 1136, "line entries")
+    cc = {}
+    for c in m.coments:
+        cc[c.cclass] = cc.get(c.cclass, 0) + 1
+    eq(cc.get(0xD3), 41, "0xD3 debug records")
+    eq(cc.get(0xCB), 50, "0xCB source-file records")
+
+
+@test
+def test_pe_sections():
+    if not os.path.isfile(EXE):
+        raise Skip("TestDashboard.exe not found")
+    pe = read_pe(EXE)
+    eq(pe.image_base, 0x400000, "image base")
+    eq(pe.machine, 0x14C, "machine (x86)")
+    eq(pe.sections[0].name, ".text", "first section")
+    assert pe.sections[0].is_code, "first section should be code"
+    eq(pe.va_to_seg_off(0x4026B4), (1, 5812), "VIEWHISTORY VA -> seg/off")
+    eq(pe.va_to_seg_off(0x48BEFC), (2, 7932), "VMT$ERRORCLASS VA -> seg/off")
+
+
+@test
+def test_map_reader():
+    if not os.path.isfile(MAP):
+        raise Skip("TestDashboard.MAP not found")
+    pubs, segs = read_map(MAP)
+    eq(len(pubs), 1645, "publics count (baseline)")
+    by = {p.name: p.va for p in pubs}
+    eq(by.get("VIEWHISTORY@F10ERRORCLASS"), 0x4026B4, "VIEWHISTORY va")
+    eq(by.get("DESTRUCT@F10ERRORCLASS"), 0x4047D8, "DESTRUCT va")
+    eq(by.get("VMT$ERRORCLASS"), 0x48BEFC, "VMT$ERRORCLASS va")
+    assert "INIT@F10THISWINDOW" not in by, "local method must NOT be a public"
+
+
+# ---- end-to-end: generate -> yaml2pdb -> read back / symbolize ---------------
+@test
+def test_e2e_publics_pdb():
+    if not LLVM:
+        raise Skip("LLVM tools not found")
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    out = tempfile.mkdtemp(prefix="clarionpdb_")
+    yaml = os.path.join(out, "td.yaml")
+    pdb = os.path.join(out, "TestDashboard.pdb")
+    text, stats = generate(EXE, MAP)
+    open(yaml, "w", encoding="utf-8").write(text)
+    eq(stats["emitted"], 1645, "emitted publics")
+
+    r = subprocess.run([tool("llvm-pdbutil"), "yaml2pdb", "-pdb", pdb, yaml],
+                       capture_output=True, text=True)
+    assert os.path.isfile(pdb), f"pdb not created: {r.stderr[-300:]}"
+
+    d = subprocess.run([tool("llvm-pdbutil"), "dump", "--publics", pdb],
+                       capture_output=True, text=True).stdout
+    eq(d.count("S_PUB32"), 1645, "S_PUB32 round-tripped")
+
+    # RSDS patch a copy of the exe, then symbolize via the bound PDB
+    patched = os.path.join(out, "TestDashboard.patched.exe")
+    rsds_patch(EXE, patched, "TestDashboard.pdb",
+               "{A11C0000-C1A1-40DB-9C1A-000000000001}", 1)
+
+    def sym(addr):
+        r = subprocess.run([tool("llvm-symbolizer"), f"--obj={patched}", hex(addr)],
+                           capture_output=True, text=True)
+        return r.stdout.splitlines()[0].strip() if r.stdout.strip() else ""
+
+    eq(sym(0x4026B4), "VIEWHISTORY@F10ERRORCLASS", "symbolize public #1")
+    eq(sym(0x4047D8), "DESTRUCT@F10ERRORCLASS", "symbolize public #2")
+    # known v1a limitation: local method falls through to nearest public
+    assert sym(0x483844) != "INIT@F10THISWINDOW", \
+        "local method unexpectedly resolved (v3 not yet implemented)"
+    shutil.rmtree(out, ignore_errors=True)
+
+
+@test
+def test_e2e_lines_in_pdb():
+    """v1b: TSWD line data is extracted, relocated, attributed to source files,
+    and lands correctly in the PDB's line table (verified via dump -l).
+    (Debugger *resolution* of these lines needs S_GPROC32/contributions — v3.)"""
+    if not LLVM:
+        raise Skip("LLVM tools not found")
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    out = tempfile.mkdtemp(prefix="clarionpdb_l_")
+    yaml = os.path.join(out, "td.lines.yaml")
+    pdb = os.path.join(out, "TestDashboard.lines.pdb")
+    text, stats = build_lines(EXE, MAP)
+    open(yaml, "w", encoding="utf-8").write(text)
+    eq(stats["unmapped"], 0, "all LT1 entries mapped to a code segment")
+    assert stats["mapped"] > 3000, f"expected >3000 line entries, got {stats['mapped']}"
+
+    r = subprocess.run([tool("llvm-pdbutil"), "yaml2pdb", "-pdb", pdb, yaml],
+                       capture_output=True, text=True)
+    assert os.path.isfile(pdb), f"pdb not created: {r.stderr[-300:]}"
+
+    d = subprocess.run([tool("llvm-pdbutil"), "dump", "-l", pdb],
+                       capture_output=True, text=True).stdout
+    assert "StringTheory.clw" in d, "StringTheory.clw lines missing from PDB"
+    # the StringTheory line block should carry >1000 line/addr entries
+    import re as _re
+    m = _re.search(r"StringTheory\.clw.*?line/addr entries = (\d+)", d, _re.S)
+    assert m and int(m.group(1)) > 1000, "StringTheory line block too small"
+    shutil.rmtree(out, ignore_errors=True)
+
+
+@test
+def test_codeview_ir():
+    """The front-end -> back-end IR contract (consumed by the C++ emitter)."""
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    ir = build_ir(EXE, MAP)
+    eq(ir["machine"], "x86", "machine")
+    eq(ir["image_base"], 0x400000, "image base")
+    eq(len(ir["sections"]), 7, "sections")
+    eq(len(ir["publics"]), 1645, "publics")
+    nproc = sum(len(m["procs"]) for m in ir["modules"])
+    nline = sum(len(m["lines"]) for m in ir["modules"])
+    eq(nproc, 1472, "procs")
+    eq(nline, 3411, "lines")
+    # spot-check a known proc + a known line module
+    st = next((m for m in ir["modules"] if m["file"] == "StringTheory.clw"), None)
+    assert st and len(st["lines"]) > 1000, "StringTheory lines present in IR"
+
+
+# ---- runner -----------------------------------------------------------------
+def main():
+    print(f"LLVM bin : {LLVM or '(none — e2e tests will skip)'}")
+    print(f"samples  : {SAMPLES}\n")
+    npass = nfail = nskip = 0
+    for fn in TESTS:
+        try:
+            fn()
+            print(f"  PASS  {fn.__name__}")
+            npass += 1
+        except Skip as s:
+            print(f"  SKIP  {fn.__name__}  ({s})")
+            nskip += 1
+        except AssertionError as a:
+            print(f"  FAIL  {fn.__name__}  -> {a}")
+            nfail += 1
+        except Exception as ex:  # noqa: BLE001
+            print(f"  ERROR {fn.__name__}  -> {type(ex).__name__}: {ex}")
+            nfail += 1
+    print(f"\n{npass} passed, {nfail} failed, {nskip} skipped")
+    sys.exit(1 if nfail else 0)
+
+
+if __name__ == "__main__":
+    main()
