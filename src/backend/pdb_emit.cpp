@@ -28,7 +28,9 @@
 #include "llvm/DebugInfo/PDB/Native/GSIStreamBuilder.h"
 #include "llvm/DebugInfo/PDB/Native/InfoStreamBuilder.h"
 #include "llvm/DebugInfo/PDB/Native/PDBFileBuilder.h"
+#include "llvm/DebugInfo/PDB/Native/RawConstants.h"
 #include "llvm/DebugInfo/PDB/Native/TpiStreamBuilder.h"
+#include "llvm/DebugInfo/MSF/MSFBuilder.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/CommandLine.h"
@@ -154,6 +156,11 @@ int main(int Argc, char **Argv) {
   PDBFileBuilder Builder(Alloc);
   must(Builder.initialize(4096)); // block size
 
+  // Reserve the fixed PDB streams (Old MSF dir, PDB, TPI, DBI, IPI). Without
+  // these the MSF layout is undersized and commit() fails "stream too short".
+  for (uint32_t S = 0; S < kSpecialStreamCount; ++S)
+    cantFail(Builder.getMsfBuilder().addStream(0));
+
   // ---- PDB Info stream ----------------------------------------------------
   // GUID/age must match the RSDS we patch into the EXE (src/pe/rsds_patch.py).
   InfoStreamBuilder &Info = Builder.getInfoBuilder();
@@ -164,6 +171,7 @@ int main(int Argc, char **Argv) {
   codeview::GUID Guid = {{0x00, 0x00, 0x1C, 0xA1, 0xA1, 0xC1, 0xDB, 0x40,
                          0x9C, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
   Info.setGuid(Guid);
+  Info.setSignature(0);
   Info.addFeature(PdbRaw_FeatureSig::VC140);
 
   // ---- empty TPI / IPI (types arrive in v2) -------------------------------
@@ -179,15 +187,15 @@ int main(int Argc, char **Argv) {
 
   // Section header dbg stream (RVA->section mapping for the debugger).
   auto Hdrs = buildSectionHeaders(I);
-  Dbi.addDbgStream(DbgHeaderType::SectionHdr,
-                   {reinterpret_cast<const uint8_t *>(Hdrs.data()),
-                    Hdrs.size() * sizeof(object::coff_section)});
+  must(Dbi.addDbgStream(DbgHeaderType::SectionHdr,
+                        {reinterpret_cast<const uint8_t *>(Hdrs.data()),
+                         Hdrs.size() * sizeof(object::coff_section)}));
+  Dbi.createSectionMap(Hdrs);
 
-  // Section map (segment table). TODO(verify): helper name/signature.
-  // Dbi.createSectionMap(SecHeaders);
-
-  // Per-module strings/checksums use a shared PDB string table.
-  auto &Strings = Builder.getStringTableBuilder();
+  // One CodeView string table shared by all modules' checksum/line subsections.
+  // Must outlive commit() (the subsections hold references); its contents become
+  // the PDB /names stream via setStrings() after the module loop.
+  DebugStringTableSubsection CvStrings;
 
   // ---- modules: procedures (S_GPROC32) + lines ----------------------------
   for (size_t Mi = 0; Mi < I.Modules.size(); ++Mi) {
@@ -219,14 +227,15 @@ int main(int Argc, char **Argv) {
 
     // line subsection (+ file checksums)
     if (!M.Lines.empty()) {
-      auto Checksums = std::make_shared<DebugChecksumsSubsection>(Strings);
+      must(Dbi.addModuleSourceFile(Mod, M.File));
+      auto Checksums = std::make_shared<DebugChecksumsSubsection>(CvStrings);
       Checksums->addChecksum(M.File, FileChecksumKind::None, {});
       Mod.addDebugSubsection(Checksums);
 
       // group is contiguous in section 1; emit one block spanning the module
       uint32_t Base = M.Lines.front().Off;
       uint32_t Span = M.Lines.back().Off - Base + 1;
-      auto Lines = std::make_shared<DebugLinesSubsection>(*Checksums, Strings);
+      auto Lines = std::make_shared<DebugLinesSubsection>(*Checksums, CvStrings);
       Lines->createBlock(M.File);
       Lines->setCodeSize(Span);
       Lines->setRelocationAddress(M.Lines.front().Seg, Base);
@@ -234,7 +243,6 @@ int main(int Argc, char **Argv) {
         Lines->addLineInfo(L.Off - Base,
                            LineInfo(L.Line, L.Line, /*IsStatement=*/true));
       Mod.addDebugSubsection(Lines);
-      Mod.addSourceFile(M.File);
     }
 
     // ---- section contributions (THE piece yaml2pdb can't emit) ------------
@@ -252,15 +260,27 @@ int main(int Argc, char **Argv) {
     }
   }
 
+  // Copy the CodeView string table into the PDB /names stream (the checksum
+  // subsections' file-name offsets refer into it).
+  Builder.getStringTableBuilder().setStrings(CvStrings);
+
   // ---- publics (GSI) ------------------------------------------------------
-  GSIStreamBuilder &Gsi = Builder.getGsiBuilder();
-  for (const IrPublic &P : I.Publics) {
-    PublicSym32 Pub(SymbolRecordKind::PublicSym32);
-    Pub.Offset = P.Off;
-    Pub.Segment = P.Seg;
-    Pub.Flags = P.Code ? PublicSymFlags::Function : PublicSymFlags::None;
-    Pub.Name = P.Name;
-    Gsi.addPublicSymbol(Pub);
+  // LLVM 18: bulk API. BulkPublic.Name is a borrowed pointer — the backing
+  // strings live in I.Publics, which outlives the commit below.
+  if (!I.Publics.empty()) {
+    GSIStreamBuilder &Gsi = Builder.getGsiBuilder();
+    std::vector<BulkPublic> Pubs;
+    Pubs.reserve(I.Publics.size());
+    for (const IrPublic &P : I.Publics) {
+      BulkPublic B;
+      B.Name = P.Name.c_str();
+      B.NameLen = (uint32_t)P.Name.size();
+      B.Offset = P.Off;
+      B.Segment = P.Seg;
+      B.setFlags(P.Code ? PublicSymFlags::Function : PublicSymFlags::None);
+      Pubs.push_back(B);
+    }
+    Gsi.addPublicSymbols(std::move(Pubs));
   }
 
   // ---- commit -------------------------------------------------------------
