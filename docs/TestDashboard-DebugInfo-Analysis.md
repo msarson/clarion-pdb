@@ -99,7 +99,7 @@ Blob base = file offset **`0xAF400`**, length **`0xD30C8`** (~864 KB). It begins
 | +0x20 | `0x474AC` | **symbol-name string pool** (bounds the +0x1C table) |
 | +0x24 | `36` | module count |
 | +0x28 | … | module backref array (one u32 per module) |
-| +0x2C | … | **typed symbol tree** — globals/file-fields/locals with offsets, type codes, sizes, parent/child (the actual type/symbol data; see CA-Debugger §+0x2C). Aligns with the OMF `0xD3` token vocabulary (§5.6 / §6.5). |
+| +0x2C | … | **typed symbol tree** — globals/file-fields/locals with offsets, type codes, sizes, parent/child (see CA-Debugger §+0x2C). Aligns with the OMF `0xD3` token vocabulary (§5.6 / §6.5). **Decoded:** tag-04 records (`tag\|u32 link\|u32 nameRef\|u32 rva\|u32 backref\|typeinfo`); `linkBase = mode(recOff−link)` ≈ `tbl2C−0x12`; tag-04 with a non-`.text` rva = a **static data global** (`src/tswd/tswd_symbols.py` → `S_GDATA32`). The tag-0C member/child tree (GROUP field breakdown) is **not yet decoded** — child-pointer base convention unsolved. |
 
 ### 3.1 Source file-name table (`+0xC8`)
 

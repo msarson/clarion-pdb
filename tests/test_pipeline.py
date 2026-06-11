@@ -213,6 +213,11 @@ def test_codeview_ir():
     # spot-check a known proc + a known line module
     st = next((m for m in ir["modules"] if m["file"] == "StringTheory.clw"), None)
     assert st and len(st["lines"]) > 1000, "StringTheory lines present in IR"
+    # typed data globals (TSWD +0x2C) — VMT$ERRORCLASS is a known data symbol
+    eq(len(ir["globals"]), 133, "data globals")
+    ve = next((g for g in ir["globals"] if g["name"] == "VMT$ERRORCLASS"), None)
+    assert ve and (ve["seg"], ve["off"]) == (2, 7932), \
+        f"VMT$ERRORCLASS global addr: {ve}"
 
 
 # ---- v2: types (OMF 0xD3 decoder -> IR -> TPI) ------------------------------
@@ -247,6 +252,51 @@ def test_d3_decoder_types():
     eq((mm["INVVALUE"].offset, mm["INVVALUE"].type.kind, mm["INVVALUE"].type.size),
        (60, "decimal", 8), "BarRowQ.invValue DECIMAL(15,2)")
     eq(mm["PROFIT"].offset, 68, "BarRowQ.profit offset")
+
+
+@test
+def test_tswd_data_globals():
+    """The TSWD +0x2C decoder recovers static-data globals with correct
+    addresses (cross-checked: VMT$ERRORCLASS rva == its MAP public VA)."""
+    if not os.path.isfile(EXE):
+        raise Skip("TestDashboard.exe not found")
+    from tswd.tswd_symbols import read_globals
+    gs = {g.name: g for g in read_globals(EXE)}
+    ve = gs.get("VMT$ERRORCLASS")
+    assert ve and ve.rva == 0x8BEFC, f"VMT$ERRORCLASS rva: {ve}"  # VA 0x48BEFC
+    cm = gs.get("COLORMAP")
+    assert cm and cm.size == 54 and cm.kind == 0x08, f"COLORMAP: {cm}"
+
+
+@test
+def test_e2e_globals_in_pdb():
+    """v2b end-to-end: typed data globals -> S_GDATA32 via the C++ emitter,
+    read back by llvm-pdbutil with the right address and (byte-array) type."""
+    if not LLVM:
+        raise Skip("LLVM tools not found")
+    if not os.path.isfile(EMIT):
+        raise Skip("clarion-pdb-emit.exe not built")
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    import json
+    out = tempfile.mkdtemp(prefix="clarionpdb_g_")
+    irf = os.path.join(out, "td.ir.json")
+    pdb = os.path.join(out, "td.g.pdb")
+    ir = build_ir(EXE, MAP)
+    assert len(ir["globals"]) > 100, f"expected >100 globals, got {len(ir['globals'])}"
+    json.dump(ir, open(irf, "w"))
+    r = subprocess.run([EMIT, irf, "-o", pdb], capture_output=True, text=True)
+    assert os.path.isfile(pdb), f"pdb not emitted: {r.stderr[-300:]}"
+
+    d = subprocess.run([tool("llvm-pdbutil"), "dump", "-globals", pdb],
+                       capture_output=True, text=True).stdout
+    assert d.count("S_GDATA32") == len(ir["globals"]), "S_GDATA32 count mismatch"
+    # VMT$ERRORCLASS lands at the known data address (0002:7932)
+    import re as _re
+    m = _re.search(r"S_GDATA32 \[size = \d+\] `VMT\$ERRORCLASS`\s*\n\s*type = .*?addr = (\d+):(\d+)", d)
+    assert m and (int(m.group(1)), int(m.group(2))) == (2, 7932), \
+        "VMT$ERRORCLASS global address"
+    shutil.rmtree(out, ignore_errors=True)
 
 
 @test

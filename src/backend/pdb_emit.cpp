@@ -85,6 +85,7 @@ struct IrTypeRef {
 };
 struct IrMember { std::string Name; uint32_t Offset; IrTypeRef Type; };
 struct IrType { std::string Name; uint32_t Size; std::vector<IrMember> Members; };
+struct IrGlobal { uint16_t Seg; uint32_t Off; std::string Name; IrTypeRef Type; };
 struct Ir {
   std::string Machine;
   uint64_t ImageBase;
@@ -92,6 +93,7 @@ struct Ir {
   std::vector<IrPublic> Publics;
   std::vector<IrModule> Modules;
   std::vector<IrType> Types;
+  std::vector<IrGlobal> Globals;
 };
 
 IrTypeRef parseTypeRef(json::Object *O) {
@@ -178,6 +180,17 @@ Ir loadIr(StringRef Path) {
         Ty.Members.push_back(std::move(Mm));
       }
       I.Types.push_back(std::move(Ty));
+    }
+  }
+  if (json::Array *GA = O->getArray("globals")) {
+    for (json::Value &GV : *GA) {
+      json::Object *G = GV.getAsObject();
+      IrGlobal Gl;
+      Gl.Seg = (uint16_t)*G->getInteger("seg");
+      Gl.Off = (uint32_t)*G->getInteger("off");
+      Gl.Name = G->getString("name")->str();
+      Gl.Type = parseTypeRef(G->getObject("type"));
+      I.Globals.push_back(std::move(Gl));
     }
   }
   return I;
@@ -303,6 +316,13 @@ int main(int Argc, char **Argv) {
     StructMap[T.Name] = TTB.writeLeafType(CR);
   }
 
+  // Resolve global-variable types BEFORE flushing the type table to TPI (their
+  // array-of-byte types are appended to the same TTB).
+  std::vector<TypeIndex> GlobalTypes;
+  GlobalTypes.reserve(I.Globals.size());
+  for (const IrGlobal &G : I.Globals)
+    GlobalTypes.push_back(resolve(G.Type));
+
   // Push the serialized type records into the TPI stream with correct hashes
   // (R1: never hand-roll TPI hashes — derive them from the record bytes).
   {
@@ -401,11 +421,11 @@ int main(int Argc, char **Argv) {
   // subsections' file-name offsets refer into it).
   Builder.getStringTableBuilder().setStrings(CvStrings);
 
-  // ---- publics (GSI) ------------------------------------------------------
-  // LLVM 18: bulk API. BulkPublic.Name is a borrowed pointer — the backing
-  // strings live in I.Publics, which outlives the commit below.
+  // ---- publics + globals (GSI) --------------------------------------------
+  // Name pointers are borrowed; backing strings live in I.Publics / I.Globals,
+  // which outlive the commit below.
+  GSIStreamBuilder &Gsi = Builder.getGsiBuilder();
   if (!I.Publics.empty()) {
-    GSIStreamBuilder &Gsi = Builder.getGsiBuilder();
     std::vector<BulkPublic> Pubs;
     Pubs.reserve(I.Publics.size());
     for (const IrPublic &P : I.Publics) {
@@ -419,11 +439,21 @@ int main(int Argc, char **Argv) {
     }
     Gsi.addPublicSymbols(std::move(Pubs));
   }
+  // Typed data globals -> S_GDATA32 (v2b). Type indices were resolved above.
+  for (size_t Gi = 0; Gi < I.Globals.size(); ++Gi) {
+    const IrGlobal &G = I.Globals[Gi];
+    DataSym Data(SymbolRecordKind::GlobalData);
+    Data.Type = GlobalTypes[Gi];
+    Data.DataOffset = G.Off;
+    Data.Segment = G.Seg;
+    Data.Name = G.Name;
+    Gsi.addGlobalSymbol(Data);
+  }
 
   // ---- commit -------------------------------------------------------------
   codeview::GUID Ignored;
   must(Builder.commit(OutPath, &Ignored));
   outs() << "wrote " << OutPath << "  (" << I.Publics.size() << " publics, "
-         << I.Modules.size() << " modules)\n";
+         << I.Globals.size() << " globals, " << I.Modules.size() << " modules)\n";
   return 0;
 }

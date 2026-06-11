@@ -272,9 +272,16 @@ Cross-referencing a sibling project (`F:/Playground/CA-Debugger`, a Clarion sour
 - `_find_blob` now locates the TOC **structurally** (ascending non-zero stream offsets), build-agnostic — there are two `TSWD` tags (the PE debug-dir descriptor + the real TOC).
 - **Verified resolution** through the C++ emitter: `llvm-symbolizer 0x401480 → ABERROR.CLW:1221` (cross-checked: that VA is in `STRINGTHEORY_TEXT`/`ABERROR_TEXT` MAP segments — `+0x1C` agrees with the MAP). Tests **9/9** (added `test_e2e_line_resolution`; updated counts). Analysis doc §3 corrected.
 
+### ✅ v2b — typed data globals (`S_GDATA32`) from the TSWD `+0x2C` symbol tree.
+
+- **`src/tswd/tswd_symbols.py`** decodes the `+0x2C` typed-symbol tree: tag-04 records (`tag|u32 link|u32 nameRef|u32 rva|u32 backref|typeinfo`), recovering `linkBase` as the mode of `recOff−link` (self-consistency), names via the `+0x20` pool. A tag-04 whose `rva` is in an initialized-data section (not `.text`) is a **static global**. **133 data globals** for `TestDashboard.exe` (COLORMAP, DEFAULTERRORS, `STDERRORFILE$RECORD` file buffer, VMT$/VMTP$ vtables). Verified: `VMT$ERRORCLASS → rva 0x8BEFC` == its MAP public VA `0x48BEFC`.
+- **`ir.py`** adds a `globals[]` section (`seg/off/name/type`), data-section only, deduped. **`pdb_emit.cpp`** emits `S_GDATA32` via `GSIStreamBuilder::addGlobalSymbol(DataSym)`, type indices resolved into the same TTB before the TPI flush.
+- **Verified:** `llvm-pdbutil dump -globals` shows 133 `S_GDATA32`; `VMT$ERRORCLASS @ 0002:7932` (matches the public); `COLORMAP` typed `LF_ARRAY[54] of uint8`. PDB sound (`Has Globals: true`). Tests **11/11** (added `test_tswd_data_globals`, `test_e2e_globals_in_pdb`).
+- **Limitation:** globals are typed as `array[size] of byte` (faithful name+address+size). The GROUP/RECORD **member breakdown** needs the `+0x2C` child-pointer tree, whose base convention is unsolved (open in CA-Debugger too) — deferred.
+
 **Remaining (polish, not blockers):**
-1. ~~**v2 types**~~ ✅ done. Next within types: cross-type `&`→struct linking; **typed globals (`S_GDATA32`)** — the TSWD `+0x2C` typed-symbol tree (tag-04 statics: `name→RVA→type`) is the data source, and its type codes match our `0xD3` vocabulary (CA-Debugger §+0x2C); DECIMAL/CSTRING NatVis (v5); class/VMT (v4); decode all `.obj`s, not just one.
-2. ~~**Extend line coverage**~~ ✅ done (above) — `+0x1C` gives full per-module coverage with exact attribution.
+1. ~~**v2 types**~~ ✅. ~~**typed globals (`S_GDATA32`)**~~ ✅ (v2b above). Next within types: GROUP-global **member breakdown** (crack the `+0x2C` child tree, or link globals to multi-`.obj` `0xD3` structs by name); cross-type `&`→struct linking; DECIMAL/CSTRING NatVis (v5); class/VMT (v4).
+2. ~~**Extend line coverage**~~ ✅ done — `+0x1C` gives full per-module coverage with exact attribution.
 3. **GUID handling** — make the emitter's RSDS GUID a flag / derive per-build (currently fixed, matches `rsds_patch` default).
 4. **Package** as a single self-contained exe (friction tenet); wire `ir.py` → emitter → `rsds_patch` into one `clarion-pdb <exe>` command. *(line-resolution e2e test now exists.)*
 

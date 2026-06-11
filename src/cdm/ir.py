@@ -18,7 +18,9 @@ IR shape (JSON):
                  "lines": [ {"seg":1, "off":..., "line":161} ] }, ... ],
   "types":    [ {"name":"BARWRAP", "kind":"struct", "size":184,
                  "members":[ {"name":"LABELKEY", "offset":0,
-                              "type": <typeref>}, ... ]}, ... ]
+                              "type": <typeref>}, ... ]}, ... ],
+  "globals":  [ {"seg":2, "off":7932, "name":"VMT$ERRORCLASS",
+                 "type": <typeref>}, ... ]            # S_GDATA32 data globals
 }
 A <typeref> is one of: {"prim":<char|i1|i2|i4|byte|u2|u4|r4|r8>},
 {"array":{"count":N,"elem":<typeref>}}, {"ptr":<typeref|null>}, {"struct":<name>}.
@@ -35,8 +37,33 @@ from pe.pe_sections import read_pe              # noqa: E402
 from map.map_reader import read_map              # noqa: E402
 from tswd.tswd_lines import read_tswd            # noqa: E402
 from omf.d3_decoder import decode_module, struct_ir  # noqa: E402
+from tswd.tswd_symbols import read_globals             # noqa: E402
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def build_globals(exe: str, pe) -> list:
+    """Static-data globals from the TSWD +0x2C tree -> S_GDATA32 IR entries.
+
+    v2b: emit name + address + faithful size (typed as array[size] of byte).
+    Member breakdown for GROUP/RECORD globals is deferred (the +0x2C child-tree
+    base convention is unsolved — see tswd_symbols). Data globals only (rva not
+    in a code section); deduped by (seg, off, name).
+    """
+    out, seen = [], set()
+    for g in read_globals(exe):
+        so = pe.va_to_seg_off(pe.image_base + g.rva)
+        if so is None or pe.sections[so[0] - 1].is_code:
+            continue
+        seg, off = so
+        key = (seg, off, g.name)
+        if key in seen:
+            continue
+        seen.add(key)
+        sz = max(g.size, 1)
+        out.append({"seg": seg, "off": off, "name": g.name,
+                    "type": {"array": {"count": sz, "elem": {"prim": "byte"}}}})
+    return out
 
 
 def build_types(obj: str) -> list:
@@ -92,8 +119,9 @@ def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
                       "rawsize": s.rawsize, "rawptr": s.rawptr,
                       "characteristics": s.characteristics, "code": s.is_code}
                      for s in pe.sections],
-        "publics": [], "modules": [], "types": [],
+        "publics": [], "modules": [], "types": [], "globals": [],
     }
+    ir["globals"] = build_globals(exe, pe)
     if obj:
         ir["types"] = build_types(obj)
 
@@ -160,4 +188,4 @@ if __name__ == "__main__":
           f"modules={len(ir['modules'])} "
           f"procs={sum(len(m['procs']) for m in ir['modules'])} "
           f"lines={sum(len(m['lines']) for m in ir['modules'])} "
-          f"types={len(ir['types'])}")
+          f"types={len(ir['types'])} globals={len(ir['globals'])}")
