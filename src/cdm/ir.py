@@ -37,8 +37,24 @@ from pe.pe_sections import read_pe              # noqa: E402
 from map.map_reader import read_map              # noqa: E402
 from tswd.tswd_lines import read_tswd            # noqa: E402
 from omf.d3_decoder import decode_module, struct_ir  # noqa: E402
-from tswd.tswd_symbols import read_globals, read_procs  # noqa: E402
+from tswd.tswd_symbols import read_globals, read_procs, read_locals  # noqa: E402
 import bisect                                           # noqa: E402
+
+
+def _local_typeref(code: int):
+    """Clarion local/param type code -> CodeView IR type-ref. Locals don't carry
+    a clean size, so scalars use their natural width and refs/strings/groups
+    (descriptors/handles) render as a pointer. Enough to populate the Locals pane;
+    refine widths later."""
+    if code == 0x11:
+        return {"prim": "i4"}        # signed (LONG default)
+    if code == 0x12:
+        return {"prim": "byte"}      # unsigned/BYTE
+    if code in (0x13, 0x25):
+        return {"prim": "r8"}        # real
+    if code == 0x14:
+        return {"prim": "char"}
+    return {"ptr": None}             # 0x16 ref, 0x18 string-desc, 0x08 group -> pointer
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Clarion method mangling: METHOD @F <classname-len> <CLASSNAME> <param-codes>
@@ -265,6 +281,16 @@ def build_ir(exe: str, mapf: str, obj: str | None = None,
             {"seg": 1, "off": rva - text_lo, "size": size, "name": name})
     for m in mods.values():
         m["procs"].sort(key=lambda p: p["off"])
+
+    # attach local variables + parameters to each proc (keyed by entry RVA), so
+    # the emitter can put S_BPREL32 records inside the proc scope.
+    locmap = read_locals(exe, text_lo, text_hi)
+    for m in mods.values():
+        for proc in m["procs"]:
+            ls = locmap.get(proc["off"] + text_lo)
+            if ls:
+                proc["locals"] = [{"name": L.name, "fo": L.frame_off,
+                                   "type": _local_typeref(L.code)} for L in ls]
 
     # emit the real on-disk source path (from the build FileList) where known,
     # so the debugger can open the source; bare module name otherwise. Also emit

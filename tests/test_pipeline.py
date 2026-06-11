@@ -211,6 +211,11 @@ def test_codeview_ir():
     # local methods (not MAP publics) now get real procs -> breakpoints can bind
     allprocs = {p["name"] for m in ir["modules"] for p in m["procs"]}
     assert "INIT@F10THISWINDOW" in allprocs, "local method missing an S_GPROC32"
+    # local variables: INIT@F10THISWINDOW has ReturnValue (BYTE,AUTO) + SELF
+    initp = next(p for m in ir["modules"] for p in m["procs"] if p["name"] == "INIT@F10THISWINDOW")
+    lnames = {l["name"]: l for l in initp.get("locals", [])}
+    assert "RETURNVALUE" in lnames and "SELF" in lnames, f"INIT locals: {list(lnames)}"
+    eq(lnames["RETURNVALUE"]["type"], {"prim": "byte"}, "ReturnValue is BYTE")
     # source-line coverage now spans every code module (29), not just LT1's 8
     nfiles = sum(1 for m in ir["modules"] if m["lines"])
     eq(nfiles, 29, "modules with line coverage")

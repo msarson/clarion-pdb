@@ -110,7 +110,9 @@ struct IrSection {
   bool Code;
 };
 struct IrPublic { uint16_t Seg; uint32_t Off; std::string Name; bool Code; };
-struct IrProc { uint16_t Seg; uint32_t Off, Size; std::string Name; };
+struct IrTypeRef;                                  // fwd (defined below)
+struct IrLocal { int32_t FrameOff; std::string Name; std::shared_ptr<struct IrTypeRef> Type; };
+struct IrProc { uint16_t Seg; uint32_t Off, Size; std::string Name; std::vector<IrLocal> Locals; };
 struct IrLine { uint16_t Seg; uint32_t Off; uint32_t Line; };
 struct IrModule { std::string File; std::string Md5; std::vector<IrProc> Procs; std::vector<IrLine> Lines; };
 // Type-ref tree (mirrors the JSON <typeref> in src/cdm/ir.py).
@@ -191,10 +193,22 @@ Ir loadIr(StringRef Path) {
       Mod.Md5 = S->str();
     for (json::Value &PV : *M->getArray("procs")) {
       auto *P = PV.getAsObject();
-      Mod.Procs.push_back({(uint16_t)*P->getInteger("seg"),
-                           (uint32_t)*P->getInteger("off"),
-                           (uint32_t)*P->getInteger("size"),
-                           P->getString("name")->str()});
+      IrProc Pr;
+      Pr.Seg = (uint16_t)*P->getInteger("seg");
+      Pr.Off = (uint32_t)*P->getInteger("off");
+      Pr.Size = (uint32_t)*P->getInteger("size");
+      Pr.Name = P->getString("name")->str();
+      if (json::Array *LA = P->getArray("locals")) {
+        for (json::Value &LV : *LA) {
+          json::Object *Lo = LV.getAsObject();
+          IrLocal L;
+          L.FrameOff = (int32_t)*Lo->getInteger("fo");
+          L.Name = Lo->getString("name")->str();
+          L.Type = std::make_shared<IrTypeRef>(parseTypeRef(Lo->getObject("type")));
+          Pr.Locals.push_back(std::move(L));
+        }
+      }
+      Mod.Procs.push_back(std::move(Pr));
     }
     for (json::Value &LV : *M->getArray("lines")) {
       auto *L = LV.getAsObject();
@@ -417,14 +431,29 @@ int main(int Argc, char **Argv) {
       Proc.Segment = P.Seg;
       Proc.Flags = ProcSymFlags::None;
       Proc.Name = P.Name;
-      // S_END goes right after this proc record; its offset = (this proc's
-      // offset) + (this proc's serialized size).
+      // Locals/params go inside the scope as S_BPREL32 (frame-pointer-relative);
+      // S_END follows them. End must point at S_END, so account for the proc
+      // record AND every local record. Pre-serialize the locals to size them.
       uint32_t procOff = Mod.getNextSymbolOffset();
       CVSymbol Probe = SymbolSerializer::writeOneSymbol(Proc, Alloc,
                                                         CodeViewContainer::Pdb);
-      Proc.End = procOff + (uint32_t)Probe.length();
+      std::vector<CVSymbol> LocalSyms;
+      uint32_t localsLen = 0;
+      for (const IrLocal &L : P.Locals) {
+        BPRelativeSym BP(SymbolRecordKind::BPRelativeSym);
+        BP.Offset = L.FrameOff;
+        BP.Type = L.Type ? resolve(*L.Type) : TypeIndex::None();
+        BP.Name = L.Name;
+        CVSymbol S = SymbolSerializer::writeOneSymbol(BP, Alloc,
+                                                      CodeViewContainer::Pdb);
+        localsLen += (uint32_t)S.length();
+        LocalSyms.push_back(S);
+      }
+      Proc.End = procOff + (uint32_t)Probe.length() + localsLen;
       Mod.addSymbol(SymbolSerializer::writeOneSymbol(Proc, Alloc,
                                                      CodeViewContainer::Pdb));
+      for (const CVSymbol &S : LocalSyms)
+        Mod.addSymbol(S);
       ScopeEndSym End(SymbolRecordKind::ScopeEndSym);
       Mod.addSymbol(SymbolSerializer::writeOneSymbol(End, Alloc,
                                                      CodeViewContainer::Pdb));
