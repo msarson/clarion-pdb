@@ -98,18 +98,23 @@ def main(argv=None):
     guid = args.guid or gen_guid()
     filelist = find_filelist(exe, args.filelist)
 
-    # 1) front-end -> CodeView IR
+    # 1) front-end -> CodeView IR (+ generated NatVis for STRING/DECIMAL)
     ir = build_ir(exe, mapf, args.obj, filelist)
+    natvis = ir.pop("natvis", "")
     ir_path = (os.path.splitext(pdb)[0] + ".ir.json") if args.keep_ir \
         else os.path.join(tempfile.gettempdir(), f"clarion_pdb_{os.getpid()}.ir.json")
     json.dump(ir, open(ir_path, "w"))
+    nv_path = (os.path.splitext(pdb)[0] + ".natvis") if args.keep_ir \
+        else os.path.join(tempfile.gettempdir(), f"clarion_pdb_{os.getpid()}.natvis")
+    open(nv_path, "w", encoding="utf-8").write(natvis)
 
-    # 2) IR -> PDB (LLVM PDBFileBuilder), GUID/age threaded through
-    r = subprocess.run([emitter, ir_path, "-o", pdb, "-guid", guid, "-age", str(args.age)],
-                       capture_output=True, text=True)
+    # 2) IR -> PDB (LLVM PDBFileBuilder), GUID/age threaded through; embed NatVis
+    r = subprocess.run([emitter, ir_path, "-o", pdb, "-guid", guid, "-age", str(args.age),
+                        "-natvis", nv_path], capture_output=True, text=True)
     if not args.keep_ir:
-        try: os.remove(ir_path)
-        except OSError: pass
+        for f in (ir_path, nv_path):
+            try: os.remove(f)
+            except OSError: pass
     if r.returncode != 0 or not os.path.isfile(pdb):
         sys.exit(f"emitter failed:\n{r.stdout}{r.stderr}")
 

@@ -220,11 +220,10 @@ def typeref(t: "CType | None"):
     if t.kind == "ref":
         return {"ptr": None}                           # target not recoverable from .obj
     if t.kind == "decimal":
-        # layout-faithful: packed BCD occupies `size` bytes; pretty-print via
-        # NatVis is a later (v5) polish per the plan.
-        return {"array": {"count": t.size, "elem": {"prim": "byte"}}}
+        # named Clarion_DECIMAL_<size>_<scale>; NatVis decodes the packed BCD.
+        return {"_dec": [t.size, t.places]}
     if t.kind == "string":                             # bare string w/o array desc
-        return {"array": {"count": t.size, "elem": {"prim": "char"}}}
+        return {"_str": t.size}
     if t.kind == "scalar":
         return {"prim": _prim_name(t.token, t.size)}
     return {"prim": "u4"}

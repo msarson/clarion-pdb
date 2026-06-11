@@ -63,6 +63,8 @@ cl::opt<std::string> OutPath("o", cl::Required, cl::desc("<out.pdb>"));
 cl::opt<std::string> GuidOpt("guid", cl::init("{A11C0000-C1A1-40DB-9C1A-000000000001}"),
                              cl::desc("RSDS GUID; must match the PE patch"));
 cl::opt<unsigned> AgeOpt("age", cl::init(1), cl::desc("PDB age; must match the PE patch"));
+cl::opt<std::string> NatvisPath("natvis", cl::init(""),
+                                cl::desc("optional .natvis file to embed as a PDB named stream"));
 
 [[noreturn]] void fail(const Twine &Msg) {
   errs() << "clarion-pdb-emit: " << Msg << "\n";
@@ -550,6 +552,17 @@ int main(int Argc, char **Argv) {
     Data.Segment = G.Seg;
     Data.Name = G.Name;
     Gsi.addGlobalSymbol(Data);
+  }
+
+  // ---- embedded NatVis ----------------------------------------------------
+  // The VS/cppvsdbg engine loads any PDB named stream whose name ends in
+  // ".natvis" (same mechanism lld's /NATVIS uses). addNamedStream copies the
+  // data, so a temporary buffer is fine.
+  if (!NatvisPath.empty()) {
+    auto NvBuf = MemoryBuffer::getFile(NatvisPath);
+    if (!NvBuf)
+      fail("cannot read --natvis " + NatvisPath);
+    must(Builder.addNamedStream("clarion.natvis", (*NvBuf)->getBuffer()));
   }
 
   // ---- commit -------------------------------------------------------------
