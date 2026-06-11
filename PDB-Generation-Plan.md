@@ -284,6 +284,20 @@ The child-pointer convention both we and CA-Debugger had left open is solved: a 
 - `src/tswd/tswd_symbols.py` walks the children (gated: only fully-resolved flat groups become structs; partial/DIM'd aggregates stay byte blobs). `ir.py` builds a per-GROUP-global `LF_STRUCTURE` (named after the global, collision-avoided vs OMF types) and points `S_GDATA32` at it. **No C++ change needed** — the emitter already resolves `{struct}` refs.
 - **Verified:** `dump -globals` shows `COLORMAP` `type = (COLORMAP)`; `dump -types` shows `LF_STRUCTURE COLORMAP` sizeof 54 with `COLOR`@0 (LONG), `TEXT`@4 / `TEXTKEY`@29 (char[25]). **14 group globals** typed as structs (COLORMAP, file-record buffers `*$RECORD`, `FILESMANAGER`, …); the rest faithful byte blobs. Tests **11/11** (member-level assertions added).
 
+### ✅✅ VALIDATED IN A REAL MS DEBUGGER (VS Code `cppvsdbg` = the Visual Studio debug engine).
+
+Loaded a `clarion-pdb`-generated PDB into the VS debugger (via VS Code's C/C++ extension, `cppvsdbg`) on the bound `TestDashboard.dbg.exe`:
+- **Call stack resolves Clarion symbols** — paused at entry showed `TestDashboard.dbg.exe!CONSTRUCT@F14TSTRINGBUILDER()` (from our publics/procs; a raw EXE frame would be a bare address).
+- **Typed globals expand with byte-exact members** — `COLORMAP` watch → `{COLOR=0, TEXT="" , TEXTKEY=""}` (our `S_GDATA32` + `LF_STRUCTURE` + the `+0x2C` child tree, member offsets correct).
+
+This is the plan's MVP "definition of done" for symbol + type resolution, confirmed in the actual MS engine (not just `llvm-symbolizer`).
+
+### ✅ Source paths + checksums — `dt` source display works; breakpoint root-cause found.
+
+- **Full source paths from the build FileList.** Parse `<proj>.cwproj.FileList.xml` (`<Opened_Files>` lists every source's absolute path) → emit the real path per line-table module instead of the bare name. `build_ir(exe, map, obj, filelist)`; driver auto-locates it (`--filelist`). No `.red` reimplementation. (`ir.py parse_filelist`.)
+- **MD5 file checksums.** Emit `FileChecksumKind::MD5` per module (the VS/DIA engine cross-references the line table's file → checksum stream and drops the mapping when it's `None`, hence "Unknown Source"). `dump -l` now shows `ABERROR.CLW (MD5: …)`; on-disk MD5 verified to match the PDB.
+- **Breakpoint root-cause (the real blocker):** the VS engine binds a source-line breakpoint to its **enclosing `S_GPROC32`**. We emit procs only for MAP **publics**; a Clarion window proc is mostly **local** methods (`ThisWindow.Init`, …) with no proc, so breakpoints there have nothing to anchor to (CA-Debugger avoids this by planting `INT3` at the address directly — engine, not PDB). **Fix = v4:** real per-method `S_GPROC32` (locals included) from the TSWD method table. *(A synthetic gap-filler-proc experiment hung llvm-symbolizer/VS and was reverted.)*
+
 **Remaining (polish, not blockers):**
 1. ~~**v2 types**~~ ✅. ~~**typed globals (`S_GDATA32`)**~~ ✅. ~~**GROUP-global member breakdown**~~ ✅ (above). Next within types: nested-GROUP / DIM'd-record fields (recurse the child tree); cross-type `&`→struct linking; DECIMAL/CSTRING NatVis (v5); class/VMT (v4).
 2. ~~**Extend line coverage**~~ ✅ done — `+0x1C` gives full per-module coverage with exact attribution.

@@ -55,12 +55,27 @@ def gen_guid() -> str:
     return "{" + str(uuid.uuid4()).upper() + "}"
 
 
+def find_filelist(exe: str, explicit: str | None) -> str | None:
+    if explicit:
+        return explicit if os.path.isfile(explicit) else sys.exit(f"FileList not found: {explicit}")
+    d = os.path.dirname(os.path.abspath(exe))
+    stem = os.path.splitext(os.path.basename(exe))[0]
+    for cand in (os.path.join(d, "obj", "debug", stem + ".cwproj.FileList.xml"),
+                 os.path.join(d, "obj", stem + ".cwproj.FileList.xml"),
+                 os.path.join(d, stem + ".cwproj.FileList.xml")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="clarion-pdb",
                                  description="Clarion EXE/DLL -> Microsoft PDB (+ RSDS-bound copy)")
     ap.add_argument("exe", help="linked Clarion PE (EXE or DLL)")
     ap.add_argument("--map", help="linker .MAP (default: auto-locate next to the EXE)")
     ap.add_argument("--obj", help="a module .obj to mine GROUP/QUEUE types from (optional)")
+    ap.add_argument("--filelist", help="<proj>.cwproj.FileList.xml for full source paths "
+                                       "(default: auto-locate under obj\\debug)")
     ap.add_argument("--pdb", help="output PDB (default: <exe stem>.pdb beside the EXE)")
     ap.add_argument("--out-exe", help="RSDS-bound EXE copy (default: <stem>.dbg.exe); see --no-patch")
     ap.add_argument("--no-patch", action="store_true", help="emit the PDB only; don't write a bound EXE")
@@ -81,9 +96,10 @@ def main(argv=None):
     exedir = os.path.dirname(os.path.abspath(exe))
     pdb = args.pdb or os.path.join(exedir, stem + ".pdb")
     guid = args.guid or gen_guid()
+    filelist = find_filelist(exe, args.filelist)
 
     # 1) front-end -> CodeView IR
-    ir = build_ir(exe, mapf, args.obj)
+    ir = build_ir(exe, mapf, args.obj, filelist)
     ir_path = (os.path.splitext(pdb)[0] + ".ir.json") if args.keep_ir \
         else os.path.join(tempfile.gettempdir(), f"clarion_pdb_{os.getpid()}.ir.json")
     json.dump(ir, open(ir_path, "w"))
@@ -107,6 +123,7 @@ def main(argv=None):
     nline = sum(len(m["lines"]) for m in ir["modules"])
     print(f"clarion-pdb: {os.path.basename(exe)}  ({ir['machine']})")
     print(f"  MAP      {mapf}")
+    print(f"  sources  {filelist if filelist else '(none — bare filenames; pass --filelist for source paths)'}")
     print(f"  PDB      {pdb}")
     print(f"  GUID     {guid}  age {args.age}")
     print(f"  symbols  {len(ir['publics'])} publics, {nproc} procs, {nline} lines, "

@@ -38,6 +38,7 @@ EXE = os.path.join(SAMPLES, "TestDashboard.exe")
 MAP = os.path.join(SAMPLES, "map", "debug", "TestDashboard.MAP")
 OBJ = os.path.join(SAMPLES, "obj", "debug", "ABERROR.obj")
 OBJ001 = os.path.join(SAMPLES, "obj", "debug", "TestDashboard001.obj")  # calibration structs
+FLIST = os.path.join(SAMPLES, "obj", "debug", "TestDashboard.cwproj.FileList.xml")
 EMIT = os.path.join(ROOT, "build", "backend", "Release", "clarion-pdb-emit.exe")
 
 
@@ -382,6 +383,23 @@ def test_e2e_line_resolution():
     assert "ABERROR.CLW:1221" in sym(0x401480), \
         f"line did not resolve: {sym(0x401480)!r}"
     shutil.rmtree(out, ignore_errors=True)
+
+
+@test
+def test_filelist_source_paths():
+    """With the build FileList.xml, line-table modules carry full on-disk source
+    paths (so a debugger can open the .clw), not bare filenames."""
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    if not os.path.isfile(FLIST):
+        raise Skip("FileList.xml not found")
+    ir = build_ir(EXE, MAP, None, FLIST)
+    ab = next((m for m in ir["modules"] if m["file"].upper().endswith("ABERROR.CLW")), None)
+    assert ab and os.path.isabs(ab["file"]) and os.path.isfile(ab["file"]), \
+        f"ABERROR.CLW not resolved to a real path: {ab and ab['file']}"
+    # without a filelist it stays a bare name
+    ir0 = build_ir(EXE, MAP)
+    assert any(m["file"] == "ABERROR.CLW" for m in ir0["modules"]), "bare name expected w/o filelist"
 
 
 @test

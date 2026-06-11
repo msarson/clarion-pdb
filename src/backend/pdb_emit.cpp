@@ -42,6 +42,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 
 #include <cctype>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -73,6 +74,13 @@ void must(Error E) {
 // Parse "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" into the 16-byte layout Python's
 // uuid.bytes_le produces (Data1/2/3 little-endian, Data4 big-endian) — the exact
 // bytes src/pe/rsds_patch.py writes, so the PDB GUID binds to the patched PE.
+std::vector<uint8_t> hexToBytes(StringRef S) {
+  std::vector<uint8_t> out;
+  for (size_t i = 0; i + 1 < S.size(); i += 2)
+    out.push_back((uint8_t)std::stoul(std::string{S[i], S[i + 1]}, nullptr, 16));
+  return out;
+}
+
 codeview::GUID parseGuid(StringRef S) {
   uint8_t raw[16] = {0};
   int n = 0;
@@ -102,7 +110,7 @@ struct IrSection {
 struct IrPublic { uint16_t Seg; uint32_t Off; std::string Name; bool Code; };
 struct IrProc { uint16_t Seg; uint32_t Off, Size; std::string Name; };
 struct IrLine { uint16_t Seg; uint32_t Off; uint32_t Line; };
-struct IrModule { std::string File; std::vector<IrProc> Procs; std::vector<IrLine> Lines; };
+struct IrModule { std::string File; std::string Md5; std::vector<IrProc> Procs; std::vector<IrLine> Lines; };
 // Type-ref tree (mirrors the JSON <typeref> in src/cdm/ir.py).
 struct IrTypeRef {
   enum K { KPrim, KArray, KPtr, KStruct } Kind = KPtr;
@@ -177,6 +185,8 @@ Ir loadIr(StringRef Path) {
     auto *M = MV.getAsObject();
     IrModule Mod;
     Mod.File = M->getString("file")->str();
+    if (auto S = M->getString("md5"))
+      Mod.Md5 = S->str();
     for (json::Value &PV : *M->getArray("procs")) {
       auto *P = PV.getAsObject();
       Mod.Procs.push_back({(uint16_t)*P->getInteger("seg"),
@@ -379,6 +389,7 @@ int main(int Argc, char **Argv) {
   // Must outlive commit() (the subsections hold references); its contents become
   // the PDB /names stream via setStrings() after the module loop.
   DebugStringTableSubsection CvStrings;
+  std::deque<std::vector<uint8_t>> Md5Store;   // keep checksum bytes alive to commit()
 
   // ---- modules: procedures (S_GPROC32) + lines ----------------------------
   for (size_t Mi = 0; Mi < I.Modules.size(); ++Mi) {
@@ -412,7 +423,12 @@ int main(int Argc, char **Argv) {
     if (!M.Lines.empty()) {
       must(Dbi.addModuleSourceFile(Mod, M.File));
       auto Checksums = std::make_shared<DebugChecksumsSubsection>(CvStrings);
-      Checksums->addChecksum(M.File, FileChecksumKind::None, {});
+      if (M.Md5.size() == 32) {                  // real MD5 -> VS/DIA binds source
+        Md5Store.push_back(hexToBytes(M.Md5));
+        Checksums->addChecksum(M.File, FileChecksumKind::MD5, Md5Store.back());
+      } else {
+        Checksums->addChecksum(M.File, FileChecksumKind::None, {});
+      }
       Mod.addDebugSubsection(Checksums);
 
       // group is contiguous in section 1; emit one block spanning the module

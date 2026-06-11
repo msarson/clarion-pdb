@@ -40,6 +40,34 @@ from omf.d3_decoder import decode_module, struct_ir  # noqa: E402
 from tswd.tswd_symbols import read_globals             # noqa: E402
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Clarion method mangling: METHOD @F <classname-len> <CLASSNAME> <param-codes>
+_METHOD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)@F(\d+)(.+)$")
+
+
+def build_classes(pubs) -> list:
+    """Group MAP public methods into classes via the @F<len><CLASS> mangling.
+
+    v4a: emit one LF_CLASS per class carrying its method roster (overloads
+    grouped by name). Methods are vanilla (non-virtual) for now — vtable slot
+    order (LF_VTSHAPE / virtual marking) and base classes come from VMT$/VMTP$
+    in a follow-on. Methods already resolve as publics/S_GPROC32; this adds the
+    type-level class so `dt ClassName` lists the members.
+    """
+    classes: dict[str, list] = {}
+    for p in pubs:
+        if "_@_" in p.name:                       # interface-impl form, defer
+            continue
+        m = _METHOD.match(p.name)
+        if not m:
+            continue
+        ln = int(m.group(2)); rest = m.group(3)
+        if ln > len(rest):
+            continue
+        cls = rest[:ln]
+        if not _IDENT.match(cls):
+            continue
+        classes.setdefault(cls, []).append(m.group(1))   # method name
+    return [{"name": c, "methods": sorted(ms)} for c, ms in sorted(classes.items())]
 
 
 def _member_typeref(code: int, size: int):
@@ -127,6 +155,21 @@ def build_types(obj: str) -> list:
     return out
 
 
+def parse_filelist(path: str) -> dict:
+    """Clarion build emits `<proj>.cwproj.FileList.xml` listing every source with
+    its full path. Return {BASENAME.UPPER: full_path} so bare PDB module names
+    (e.g. `ABERROR.CLW`) can be emitted as real on-disk paths the debugger opens."""
+    import re as _re
+    text = open(path, "r", encoding="latin1").read()
+    out = {}
+    for m in _re.finditer(r'name="([^"]+)"', text):
+        full = m.group(1)
+        base = os.path.basename(full).upper()
+        if base.rsplit(".", 1)[-1] in ("CLW", "C", "CLA", "INC", "EQU"):
+            out.setdefault(base, full)         # first (Opened_Files) wins
+    return out
+
+
 def _seg_to_source(name: str, source_files: list) -> str:
     stem = (name[:-5] if name.upper().endswith("_TEXT") else name).upper()
     for sf in source_files:
@@ -135,8 +178,10 @@ def _seg_to_source(name: str, source_files: list) -> str:
     return name
 
 
-def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
+def build_ir(exe: str, mapf: str, obj: str | None = None,
+             filelist: str | None = None) -> dict:
     pe = read_pe(exe)
+    srcmap = parse_filelist(filelist) if filelist else {}
     pubs, segs = read_map(mapf)
     source_files, entries = read_tswd(exe)   # source_files = module names by index
     code_segs = sorted([s for s in segs if "Code" in s.cls], key=lambda s: s.va)
@@ -172,7 +217,11 @@ def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
 
     mods: dict[str, dict] = {}
 
-    # procedures from code publics (grouped by module, sized by gap)
+    # procedures from code publics (grouped by module, sized by gap to next
+    # public). NOTE: local (non-public) methods get no proc here, so source-line
+    # breakpoints on them don't bind in the VS engine — the proper fix is real
+    # per-method S_GPROC32 from the TSWD method table (v4). A synthetic gap-filler
+    # experiment hung llvm-symbolizer / VS, so it was reverted.
     by_seg = {}
     for p in pubs:
         so = pe.va_to_seg_off(p.va)
@@ -205,9 +254,26 @@ def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
         mods[f]["lines"] = [{"seg": 1, "off": o, "line": ln}
                             for o, ln in sorted(offmap.items())]
 
+    # emit the real on-disk source path (from the build FileList) where known,
+    # so the debugger can open the source; bare module name otherwise. Also emit
+    # the source MD5 — the VS/DIA engine cross-references the line table's file to
+    # the checksum stream and drops the line mapping if the checksum is absent
+    # (FileChecksumKind::None), so without this VS shows "Unknown Source".
+    import hashlib
     for f, m in sorted(mods.items()):
-        ir["modules"].append({"file": f, "procs": sorted(m["procs"], key=lambda x: x["off"]),
-                              "lines": m["lines"]})
+        path = srcmap.get(f.upper(), f)
+        md5 = None
+        if os.path.isabs(path) and os.path.isfile(path):
+            try:
+                md5 = hashlib.md5(open(path, "rb").read()).hexdigest()
+            except OSError:
+                md5 = None
+        mod = {"file": path,
+               "procs": sorted(m["procs"], key=lambda x: x["off"]),
+               "lines": m["lines"]}
+        if md5:
+            mod["md5"] = md5
+        ir["modules"].append(mod)
     return ir
 
 
@@ -218,7 +284,9 @@ if __name__ == "__main__":
     out = sys.argv[3] if len(sys.argv) > 3 else \
         r"F:/Playground/DiscoverClarion/clarion-pdb/tests/spike/testdashboard.ir.json"
     obj = sys.argv[4] if len(sys.argv) > 4 else f"{base}/obj/debug/TestDashboard001.obj"
-    ir = build_ir(exe, mapf, obj)
+    flist = sys.argv[5] if len(sys.argv) > 5 else \
+        f"{base}/obj/debug/TestDashboard.cwproj.FileList.xml"
+    ir = build_ir(exe, mapf, obj, flist if os.path.isfile(flist) else None)
     json.dump(ir, open(out, "w"), indent=1)
     print("wrote", out)
     print(f"sections={len(ir['sections'])} publics={len(ir['publics'])} "
