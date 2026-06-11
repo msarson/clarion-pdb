@@ -101,6 +101,7 @@ def main(argv=None):
     # 1) front-end -> CodeView IR (+ generated NatVis for STRING/DECIMAL)
     ir = build_ir(exe, mapf, args.obj, filelist)
     natvis = ir.pop("natvis", "")
+    manifest = ir.pop("globals_manifest", None)
     ir_path = (os.path.splitext(pdb)[0] + ".ir.json") if args.keep_ir \
         else os.path.join(tempfile.gettempdir(), f"clarion_pdb_{os.getpid()}.ir.json")
     json.dump(ir, open(ir_path, "w"))
@@ -109,6 +110,11 @@ def main(argv=None):
     # explicit launch.json "visualizerFile" pointing at the sidecar.
     nv_path = os.path.splitext(pdb)[0] + ".natvis"
     open(nv_path, "w", encoding="utf-8").write(natvis)
+    # globals manifest sidecar: VS Code's cppvsdbg has no Globals pane (only
+    # Locals/Registers), so the IDE extension builds one from this list.
+    gm_path = os.path.splitext(pdb)[0] + ".globals.json"
+    if manifest is not None:
+        open(gm_path, "w", encoding="utf-8").write(json.dumps(manifest, indent=2))
 
     # 2) IR -> PDB (LLVM PDBFileBuilder), GUID/age threaded through; embed NatVis
     r = subprocess.run([emitter, ir_path, "-o", pdb, "-guid", guid, "-age", str(args.age),
@@ -132,6 +138,8 @@ def main(argv=None):
     print(f"  sources  {filelist if filelist else '(none — bare filenames; pass --filelist for source paths)'}")
     print(f"  PDB      {pdb}")
     print(f"  natvis   {nv_path}  (embedded in the PDB; for VS Code set launch.json visualizerFile to this)")
+    if manifest is not None:
+        print(f"  globals  {gm_path}  ({manifest['count']} globals, {manifest['threaded_count']} threaded/.cwtls)")
     print(f"  GUID     {guid}  age {args.age}")
     print(f"  symbols  {len(ir['publics'])} publics, {nproc} procs, {nline} lines, "
           f"{len(ir['types'])} types, {len(ir['globals'])} globals")

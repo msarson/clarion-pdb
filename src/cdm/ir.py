@@ -153,7 +153,14 @@ def build_globals(exe: str, pe, type_names: set) -> tuple:
             # scalar/STRING/ref globals -> their real primitive (LONG, REAL, char
             # array, &ref, …) from the +0x2C type code; VMT/unknown -> byte blob.
             tref = _member_typeref(g.kind, g.size)
-        globals_out.append({"seg": seg, "off": off, "name": g.name, "type": tref})
+        sec = pe.sections[seg - 1]
+        globals_out.append({"seg": seg, "off": off, "name": g.name, "type": tref,
+                            "rva": g.rva, "size": g.size, "section": sec.name,
+                            # globals in .cwtls are ,THREAD (per-thread storage); a
+                            # static S_GDATA32 address reads the wrong copy in a
+                            # stock debugger — the manifest flags them so the IDE
+                            # extension can mark/handle them (see docs §threaded).
+                            "threaded": sec.name.lower() == ".cwtls"})
     return globals_out, gtypes
 
 
@@ -250,6 +257,45 @@ def _decimal_parts(size: int, packed: bool):
 
 def _xml_escape(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+_PRIM_DISPLAY = {"i1": "SIGNED", "byte": "BYTE", "i2": "SHORT", "u2": "USHORT",
+                 "i4": "LONG", "u4": "ULONG", "r4": "SREAL", "r8": "REAL", "char": "CHAR"}
+
+
+def _type_display(t) -> str:
+    """A short human-readable rendering of a (lowered) IR type-ref for the globals
+    manifest. Clarion-ish where unambiguous; the synthesized wrapper name for
+    STRING/DECIMAL/GROUP (e.g. Clarion_DECIMAL_4_2, COLORMAP)."""
+    if not isinstance(t, dict):
+        return "?"
+    if "prim" in t:
+        return _PRIM_DISPLAY.get(t["prim"], t["prim"])
+    if "struct" in t:
+        return t["struct"]
+    if "array" in t:
+        return f"{_type_display(t['array']['elem'])}[{t['array']['count']}]"
+    if "ptr" in t:
+        return "&" + (_type_display(t["ptr"]) if t.get("ptr") else "void")
+    return "?"
+
+
+def _globals_manifest(ir: dict) -> dict:
+    """Sidecar describing every static-data global (S_GDATA32) for the IDE
+    extension's 'Globals' view — VS Code's cppvsdbg exposes only Locals/Registers
+    scopes, so a globals pane must be built extension-side from this list. The
+    `threaded` flag marks .cwtls (,THREAD) globals whose static address reads the
+    wrong per-thread copy in a stock debugger."""
+    gl = []
+    for g in ir["globals"]:
+        gl.append({"name": g["name"], "seg": g["seg"], "off": g["off"],
+                   "rva": g.get("rva"), "size": g.get("size"),
+                   "section": g.get("section"), "threaded": g.get("threaded", False),
+                   "display": _type_display(g["type"]), "type": g["type"]})
+    gl.sort(key=lambda x: x["name"])
+    return {"machine": ir["machine"], "image_base": ir["image_base"],
+            "count": len(gl), "threaded_count": sum(1 for g in gl if g["threaded"]),
+            "globals": gl}
 
 
 def _decimal_display_body(mag: str, scale: int) -> str:
@@ -479,6 +525,7 @@ def build_ir(exe: str, mapf: str, obj: str | None = None,
     # (stashed under a private key the emitter ignores; the driver writes it to a
     # file and passes --natvis so the emitter embeds it as a PDB named stream).
     ir["natvis"] = _lower_synth(ir)
+    ir["globals_manifest"] = _globals_manifest(ir)
     return ir
 
 

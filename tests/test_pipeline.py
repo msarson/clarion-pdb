@@ -296,6 +296,25 @@ def test_tswd_data_globals():
 
 
 @test
+def test_globals_manifest():
+    """The globals manifest carries section + a `threaded` flag derived from the
+    .cwtls (thread-local) section. The canonical Clarion per-thread globals
+    (GlobalRequest/Response/ErrorStatus, FilesManager) must be flagged threaded;
+    static data (COLORMAP) must not."""
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    man = build_ir(EXE, MAP)["globals_manifest"]
+    eq(man["count"], 133, "manifest global count")
+    eq(man["threaded_count"], 11, "threaded (.cwtls) count")
+    by = {g["name"]: g for g in man["globals"]}
+    for n in ("GLOBALREQUEST", "GLOBALRESPONSE", "GLOBALERRORSTATUS", "FILESMANAGER"):
+        assert by[n]["threaded"] and by[n]["section"].lower() == ".cwtls", \
+            f"{n} should be threaded (.cwtls): {by[n]}"
+    assert not by["COLORMAP"]["threaded"] and by["COLORMAP"]["section"] == ".data", \
+        f"COLORMAP should be static .data: {by['COLORMAP']}"
+
+
+@test
 def test_e2e_globals_in_pdb():
     """v2b end-to-end: typed data globals -> S_GDATA32 via the C++ emitter,
     read back by llvm-pdbutil with the right address and (byte-array) type."""
