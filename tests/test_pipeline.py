@@ -151,8 +151,13 @@ def test_e2e_publics_pdb():
                "{A11C0000-C1A1-40DB-9C1A-000000000001}", 1)
 
     def sym(addr):
-        r = subprocess.run([tool("llvm-symbolizer"), f"--obj={patched}", hex(addr)],
-                           capture_output=True, text=True)
+        # hard timeout: llvm-symbolizer can hang spinning a core on some .text
+        # addresses (the .text-start bug) — never let a stray call run unbounded.
+        try:
+            r = subprocess.run([tool("llvm-symbolizer"), f"--obj={patched}", hex(addr)],
+                               capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"llvm-symbolizer hung on {hex(addr)} (killed at 30s)")
         return r.stdout.splitlines()[0].strip() if r.stdout.strip() else ""
 
     eq(sym(0x4026B4), "VIEWHISTORY@F10ERRORCLASS", "symbolize public #1")
