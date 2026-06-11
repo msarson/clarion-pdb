@@ -528,6 +528,24 @@ Proposed Clarion → CodeView/PDB primitive mapping (now that the token table is
 | `GROUP`/`QUEUE` (0x08) | `LF_STRUCTURE` + `LF_FIELDLIST`/`LF_MEMBER` (offsets known) |
 | `&` reference (0x16) | `LF_POINTER` to target |
 
+> **Known limitation — PSTRING display (confirmed June 2026).** Following the
+> `+0x2C` **local** string leaf's pointer chain (pA/pB/pC) for `STRING(20)`,
+> `CSTRING(20)`, `PSTRING(20)` declared side-by-side: the descriptors are
+> **byte-for-byte identical** (token `0x18`, same `14 01 00 00 00 0f … 01 00 00 00`
+> leaf, same recorded length 20) — the only deltas are name-pool pointers and
+> addresses. So the sub-distinction is **absent from the debug data entirely**,
+> not just the OMF leaf. Practical effect in VS Code: STRING and CSTRING display
+> correctly via `{value,s8}` (CSTRING stops at its NUL; STRING shows the padded
+> buffer), but **PSTRING renders as `<Invalid characters in string.>`** because
+> its leading length byte (e.g. `0x08`) is a control char the `,s8` formatter
+> rejects, and we cannot detect it to skip byte 0. Resolution: **accept as a
+> documented limitation** (PSTRING is legacy/rare). A heuristic ("byte[0] < 0x20
+> ⇒ treat as PSTRING") is rejected — it would mangle real STRINGs that start with
+> a control char or are empty (`byte[0]==0`). The clean fix is an **IDE-extension
+> type hint**: the extension knows the *declared* type from the app source and
+> can pass clarion-pdb a PSTRING field list, which would emit a `Clarion_PSTRING`
+> wrapper (skip byte 0, length = byte 0).
+
 Remaining (minor) work for a faithful converter:
 
 1. Decode the **string-family sub-discriminator** if CSTRING/PSTRING must be distinguished from STRING (not in the type leaf; may require the element sub-pointer or be accepted as lossy).
