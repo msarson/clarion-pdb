@@ -189,6 +189,7 @@ class Local:
     frame_off: int     # frame-pointer-relative offset (negative = below the frame ptr)
     code: int          # Clarion type-code byte (0x11 int, 0x18 string, 0x16 ref, ...)
     target: int = 0    # for a reference (code 0x16): the referent's type code (0x18 STRING, 0x08 group, ...)
+    size: int = 0      # char count for a STRING referent (from the type descriptor)
 
 
 def read_locals(exe_path: str, text_lo: int, text_hi: int) -> dict:
@@ -233,7 +234,10 @@ def read_locals(exe_path: str, text_lo: int, text_hi: int) -> dict:
                     code = blob[p + 18]           # after the storage byte @+17
                     # for a reference (0x16): storage,typecode,target-ptr(4),target-type
                     target = blob[p + 23] if (code == 0x16 and p + 23 < tbl34) else 0
-                    out[cur].append(Local(nm, i32(p + 9), code, target))
+                    # &STRING: char count sits at target+23 in the string leaf
+                    # (18 pA pB 14 01 00 00 00 0f pC 01 00 00 00 <count>)
+                    size = u32(p + 46) if (target == 0x18 and p + 50 <= tbl34) else 0
+                    out[cur].append(Local(nm, i32(p + 9), code, target, size))
         p += 1
     return out
 
