@@ -183,6 +183,58 @@ def read_procs(exe_path: str, text_lo: int, text_hi: int) -> list:
     return sorted(out.items(), key=lambda kv: kv[1])
 
 
+@dataclass
+class Local:
+    name: str
+    frame_off: int     # frame-pointer-relative offset (negative = below the frame ptr)
+    code: int          # Clarion type-code byte (0x11 int, 0x18 string, 0x16 ref, ...)
+
+
+def read_locals(exe_path: str, text_lo: int, text_hi: int) -> dict:
+    """Local variables + parameters per procedure, from the +0x2C tree.
+
+    A local is a tag-04 record whose 2nd field is a NEGATIVE frame offset (vs a
+    proc's .text entry RVA or a global's data RVA). After the frame offset and a
+    link field comes `<storage:1><typecode:1>` (storage 0x02 = by-ref/param,
+    0x04 = auto local; typecode is the usual Clarion vocabulary). Locals are
+    scoped lexically: each belongs to the most recent preceding proc record (one
+    whose 2nd field is a .text entry RVA). Returns {proc_entry_rva: [Local,...]}.
+    """
+    data = open(exe_path, "rb").read()
+    blob = data[_find_blob(data):]
+    t = _toc(blob)
+    symPool, backref, tbl2C, tbl34 = t["symPool"], t["backref"], t["tbl2C"], t["tbl34"]
+    poolLen = backref - symPool
+
+    def u32(o): return struct.unpack_from("<I", blob, o)[0]
+    def i32(o): return struct.unpack_from("<i", blob, o)[0]
+
+    def name_of(rel):
+        if not (1 <= rel < poolLen) or blob[symPool + rel - 1] != 0:
+            return None
+        s = symPool + rel
+        e = blob.index(0, s)
+        nm = blob[s:e].decode("latin1", "replace")
+        return nm if nm and all(0x20 <= ord(c) < 0x7F for c in nm) else None
+
+    out = {}
+    cur = None                                   # current proc entry RVA
+    p = tbl2C
+    while p + 19 <= tbl34:
+        if blob[p] == 0x04 or blob[p] == 0x05:
+            nm = name_of(u32(p + 5))
+            if nm:
+                f3 = u32(p + 9)
+                if text_lo <= f3 < text_hi:       # proc: entry RVA in .text
+                    cur = f3
+                    out.setdefault(cur, [])
+                elif (f3 & 0x80000000) and cur is not None:   # negative -> local
+                    code = blob[p + 18]           # after the storage byte @+17
+                    out[cur].append(Local(nm, i32(p + 9), code))
+        p += 1
+    return out
+
+
 if __name__ == "__main__":
     import sys
     sys.path.insert(0, ".")
