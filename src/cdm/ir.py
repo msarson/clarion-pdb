@@ -37,7 +37,8 @@ from pe.pe_sections import read_pe              # noqa: E402
 from map.map_reader import read_map              # noqa: E402
 from tswd.tswd_lines import read_tswd            # noqa: E402
 from omf.d3_decoder import decode_module, struct_ir  # noqa: E402
-from tswd.tswd_symbols import read_globals             # noqa: E402
+from tswd.tswd_symbols import read_globals, read_procs  # noqa: E402
+import bisect                                           # noqa: E402
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Clarion method mangling: METHOD @F <classname-len> <CLASSNAME> <param-codes>
@@ -216,32 +217,12 @@ def build_ir(exe: str, mapf: str, obj: str | None = None,
                               "code": pe.sections[seg - 1].is_code})
 
     mods: dict[str, dict] = {}
+    text = pe.sections[0]
+    text_lo, text_hi = text.vaddr, text.vaddr + max(text.vsize, text.rawsize)
 
-    # procedures from code publics (grouped by module, sized by gap to next
-    # public). NOTE: local (non-public) methods get no proc here, so source-line
-    # breakpoints on them don't bind in the VS engine — the proper fix is real
-    # per-method S_GPROC32 from the TSWD method table (v4). A synthetic gap-filler
-    # experiment hung llvm-symbolizer / VS, so it was reverted.
-    by_seg = {}
-    for p in pubs:
-        so = pe.va_to_seg_off(p.va)
-        if so is None or not pe.sections[so[0] - 1].is_code:
-            continue
-        s = seg_for_va(p.va)
-        if s:
-            by_seg.setdefault(id(s), (s, []))[1].append((p.va, p.name))
-    for _k, (s, lst) in by_seg.items():
-        lst.sort()
-        m = mods.setdefault(_seg_to_source(s.name, source_files),
-                            {"procs": [], "lines": []})
-        end = s.va + s.length
-        for i, (va, name) in enumerate(lst):
-            nxt = lst[i + 1][0] if i + 1 < len(lst) else end
-            m["procs"].append({"seg": 1, "off": pe.va_to_seg_off(va)[1],
-                               "size": max(1, nxt - va), "name": name})
-
-    # source lines (TSWD +0x1C address->line table; module attribution is exact
-    # via the record's module_idx, no MAP-segment guessing)
+    # source lines first (TSWD +0x1C address->line table; module attribution is
+    # exact via the record's module_idx). Built before procs because procs are
+    # attributed to modules by these line address-ranges.
     seen = {}
     for e in entries:
         so = pe.rva_to_seg_off(e.rva)
@@ -253,6 +234,37 @@ def build_ir(exe: str, mapf: str, obj: str | None = None,
         mods.setdefault(f, {"procs": [], "lines": []})
         mods[f]["lines"] = [{"seg": 1, "off": o, "line": ln}
                             for o, ln in sorted(offmap.items())]
+
+    # procedures: EVERY proc/method/routine from the TSWD +0x2C def table — incl.
+    # local methods the MAP lacks — so a source-line breakpoint has an enclosing
+    # S_GPROC32 to bind to (the VS engine requires it). Attribute each by its
+    # entry RVA to the module whose line range contains it (the +0x28 backref
+    # index does NOT match the +0x1C moduleIdx). Sized by gap to the next def.
+    franges = []   # (lo_off, hi_off, file) per module, section-1-relative offsets
+    for f, m in mods.items():
+        if m["lines"]:
+            offs = [ln["off"] for ln in m["lines"]]
+            franges.append((min(offs), max(offs), f))
+    franges.sort()
+    fstarts = [r[0] for r in franges]
+
+    def _owner(off):
+        j = bisect.bisect_right(fstarts, off) - 1
+        if j >= 0 and off <= franges[j][1] + 0x4000:   # tolerate cold tail past last line
+            return franges[j][2]
+        return None
+
+    procdefs = read_procs(exe, text_lo, text_hi)        # [(name, rva)] by rva
+    for i, (name, rva) in enumerate(procdefs):
+        off = rva - text_lo                              # section-1-relative
+        f = _owner(off)
+        if f is None:
+            continue
+        nxt = (procdefs[i + 1][1] - text_lo) if i + 1 < len(procdefs) else (text_hi - text_lo)
+        mods[f]["procs"].append({"seg": 1, "off": off,
+                                 "size": max(1, nxt - off), "name": name})
+    for m in mods.values():
+        m["procs"].sort(key=lambda p: p["off"])
 
     # emit the real on-disk source path (from the build FileList) where known,
     # so the debugger can open the source; bare module name otherwise. Also emit

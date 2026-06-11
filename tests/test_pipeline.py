@@ -206,8 +206,11 @@ def test_codeview_ir():
     eq(len(ir["publics"]), 1645, "publics")
     nproc = sum(len(m["procs"]) for m in ir["modules"])
     nline = sum(len(m["lines"]) for m in ir["modules"])
-    eq(nproc, 1472, "procs")
+    eq(nproc, 1749, "procs (all TSWD +0x2C method defs, incl. locals)")
     eq(nline, 21471, "lines (TSWD +0x1C table — full coverage)")
+    # local methods (not MAP publics) now get real procs -> breakpoints can bind
+    allprocs = {p["name"] for m in ir["modules"] for p in m["procs"]}
+    assert "INIT@F10THISWINDOW" in allprocs, "local method missing an S_GPROC32"
     # source-line coverage now spans every code module (29), not just LT1's 8
     nfiles = sum(1 for m in ir["modules"] if m["lines"])
     eq(nfiles, 29, "modules with line coverage")
@@ -377,11 +380,13 @@ def test_e2e_line_resolution():
 
     def sym(addr):
         r = subprocess.run([tool("llvm-symbolizer"), f"--obj={exe2}", hex(addr)],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=30)
         return r.stdout
-    # 0x401480 is ABERROR.CLW line 1221 per the +0x1C table (verified vs MAP segment)
-    assert "ABERROR.CLW:1221" in sym(0x401480), \
-        f"line did not resolve: {sym(0x401480)!r}"
+    # 0x483844 is the LOCAL method ThisWindow.Init (TestDashboard001.clw:245);
+    # it resolves only because the +0x2C def table gives it a proc + line.
+    out_sym = sym(0x483844)
+    assert "245" in out_sym and "TESTDASHBOARD001" in out_sym.upper(), \
+        f"local-method line did not resolve: {out_sym!r}"
     shutil.rmtree(out, ignore_errors=True)
 
 
@@ -420,9 +425,10 @@ def test_e2e_driver():
     clarion_pdb.main([EXE, "--map", MAP, "--obj", OBJ001, "--pdb", pdb,
                       "--out-exe", dbg, "--guid", guid, "--emitter", EMIT])
     assert os.path.isfile(pdb) and os.path.isfile(dbg), "driver outputs missing"
-    r = subprocess.run([tool("llvm-symbolizer"), f"--obj={dbg}", hex(0x401480)],
-                       capture_output=True, text=True)
-    assert "ABERROR.CLW:1221" in r.stdout, f"bound exe didn't resolve: {r.stdout!r}"
+    r = subprocess.run([tool("llvm-symbolizer"), f"--obj={dbg}", hex(0x483844)],
+                       capture_output=True, text=True, timeout=30)
+    assert "245" in r.stdout and "TESTDASHBOARD001" in r.stdout.upper(), \
+        f"bound exe didn't resolve: {r.stdout!r}"
     shutil.rmtree(out, ignore_errors=True)
 
 

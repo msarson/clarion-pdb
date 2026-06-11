@@ -41,10 +41,12 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+#include <algorithm>
 #include <cctype>
 #include <deque>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <string>
 #include <vector>
@@ -390,6 +392,7 @@ int main(int Argc, char **Argv) {
   // the PDB /names stream via setStrings() after the module loop.
   DebugStringTableSubsection CvStrings;
   std::deque<std::vector<uint8_t>> Md5Store;   // keep checksum bytes alive to commit()
+  std::vector<SectionContrib> SectionContribs; // collected, then sorted by address
 
   // ---- modules: procedures (S_GPROC32) + lines ----------------------------
   for (size_t Mi = 0; Mi < I.Modules.size(); ++Mi) {
@@ -447,6 +450,9 @@ int main(int Argc, char **Argv) {
     // ---- section contributions (THE piece yaml2pdb can't emit) ------------
     // One contribution per proc range ties this module to its addresses, so
     // the debugger consults this module's line table for those addresses.
+    // Collected here, then emitted sorted by (section, offset) below — the DBI
+    // section-contribution substream MUST be address-sorted or readers
+    // (llvm-symbolizer, DIA/VS) binary-search it wrong and hang/misresolve.
     for (const IrProc &P : M.Procs) {
       SectionContrib SC{};
       std::memset(&SC, 0, sizeof(SC));
@@ -455,9 +461,18 @@ int main(int Argc, char **Argv) {
       SC.Off = P.Off;
       SC.Size = P.Size;
       SC.Characteristics = 0x60000020; // IMAGE_SCN_CNT_CODE|MEM_EXECUTE|MEM_READ
-      Dbi.addSectionContrib(SC);
+      SectionContribs.push_back(SC);
     }
   }
+
+  // Emit section contributions in address order (sorted invariant the DBI
+  // substream requires).
+  std::sort(SectionContribs.begin(), SectionContribs.end(),
+            [](const SectionContrib &A, const SectionContrib &B) {
+              return std::tie(A.ISect, A.Off) < std::tie(B.ISect, B.Off);
+            });
+  for (const SectionContrib &SC : SectionContribs)
+    Dbi.addSectionContrib(SC);
 
   // Copy the CodeView string table into the PDB /names stream (the checksum
   // subsections' file-name offsets refer into it).

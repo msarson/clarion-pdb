@@ -141,6 +141,48 @@ def read_globals(exe_path: str) -> list[GlobalSym]:
     return out
 
 
+def read_procs(exe_path: str, text_lo: int, text_hi: int) -> list:
+    """Every proc/method/routine DEFINITION from the +0x2C tree, including local
+    (non-public) methods — the data the MAP lacks. A definition is a 12-byte
+    `{u32 nameRef, u32 entryRVA, u32 moduleBackref}` (the tail of a tag-04 record)
+    where moduleBackref is one of the +0x28 array values, entryRVA is in .text,
+    and nameRef points at a NUL-preceded name in the +0x20 pool. (CA-Debugger
+    filter.) Returns [(name, rva)] deduped by name; module attribution is done by
+    the caller via the +0x1C line ranges — the +0x28 backref index does NOT match
+    the +0x1C moduleIdx in all builds.
+    """
+    data = open(exe_path, "rb").read()
+    blob = data[_find_blob(data):]
+    t = _toc(blob)
+    symPool, backref, tbl2C, tbl34 = t["symPool"], t["backref"], t["tbl2C"], t["tbl34"]
+    hdr = struct.unpack_from("<" + "I" * 14, blob, 4)
+    modcount = hdr[8]
+    poolLen = backref - symPool
+
+    def u32(o): return struct.unpack_from("<I", blob, o)[0]
+    backset = {u32(backref + 4 * i) for i in range(modcount)}
+
+    def name_of(rel):
+        if not (1 <= rel < poolLen) or blob[symPool + rel - 1] != 0:
+            return None                          # defs are NUL-preceded in the pool
+        s = symPool + rel
+        e = blob.index(0, s)
+        nm = blob[s:e].decode("latin1", "replace")
+        return nm if nm and all(0x20 <= ord(c) < 0x7F for c in nm) else None
+
+    out = {}
+    i = tbl2C
+    while i + 12 <= tbl34:
+        if u32(i + 8) in backset:
+            rva = u32(i + 4)
+            if text_lo <= rva < text_hi:
+                nm = name_of(u32(i))
+                if nm:
+                    out.setdefault(nm, rva)
+        i += 1
+    return sorted(out.items(), key=lambda kv: kv[1])
+
+
 if __name__ == "__main__":
     import sys
     sys.path.insert(0, ".")

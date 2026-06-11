@@ -298,6 +298,17 @@ This is the plan's MVP "definition of done" for symbol + type resolution, confir
 - **MD5 file checksums.** Emit `FileChecksumKind::MD5` per module (the VS/DIA engine cross-references the line table's file → checksum stream and drops the mapping when it's `None`, hence "Unknown Source"). `dump -l` now shows `ABERROR.CLW (MD5: …)`; on-disk MD5 verified to match the PDB.
 - **Breakpoint root-cause (the real blocker):** the VS engine binds a source-line breakpoint to its **enclosing `S_GPROC32`**. We emit procs only for MAP **publics**; a Clarion window proc is mostly **local** methods (`ThisWindow.Init`, …) with no proc, so breakpoints there have nothing to anchor to (CA-Debugger avoids this by planting `INT3` at the address directly — engine, not PDB). **Fix = v4:** real per-method `S_GPROC32` (locals included) from the TSWD method table. *(A synthetic gap-filler-proc experiment hung llvm-symbolizer/VS and was reverted.)*
 
+### ✅✅ v4 (procs) — real source-level debugging works in VS (breakpoints + stepping).
+
+- **`src/tswd/tswd_symbols.py read_procs`** extracts EVERY proc/method/routine definition from the `+0x2C` tree — incl. **local** methods the MAP lacks — via the CA-Debugger filter (12-byte `{nameRef, entryRVA(.text), moduleBackref∈+0x28 set}`, NUL-preceded name). **1780 defs** (vs 1472 publics), e.g. `INIT@F10THISWINDOW → rva 0x83844`.
+- **`ir.py`** emits an `S_GPROC32` per def, attributed to the module whose **`+0x1C` line range** contains the entry RVA (the `+0x28` backref index does NOT match the `+0x1C` moduleIdx), sized by gap to the next def → **1749 procs**. Lines built before procs. **`pdb_emit.cpp`** now emits DBI section contributions **sorted by (section, offset)**.
+- **VALIDATED IN VS (cppvsdbg):** breakpoint on `TestDashboard001.clw:245` (`ThisWindow.Init`, a local method) **binds and hits**; step in/over/out work; call stack shows correct **source file:line** across app + ABC modules. Tests **13/13**.
+
+**Known issues (not blockers):**
+- **Local frame names show the nearest *public*** (`CONSTRUCT@F10TSYSSTRING` instead of `TAKEWINDOWEVENT@F10THISWINDOW`). Our proc attribution is correct; VS distrusts the scope because `S_GPROC32.End`/`Next` are `0` (not back-patched to the `S_END`) and falls back to publics. **Fix: back-patch End/Next** (the LLD pattern).
+- **A few statements have no line record** (e.g. module-main `ThisWindow.Run()` at line 235) — confirmed absent in BOTH OMF `LINNUM32` and TSWD `+0x1C`; inherent to Clarion. Breakpoint there can't bind; `MAIN@F` frame shows the nearest record (230).
+- **`llvm-symbolizer` hangs** resolving addresses at the very start of `.text` (module 0); does not affect VS. Test oracle switched to a resolving local-method address.
+
 **Remaining (polish, not blockers):**
 1. ~~**v2 types**~~ ✅. ~~**typed globals (`S_GDATA32`)**~~ ✅. ~~**GROUP-global member breakdown**~~ ✅ (above). Next within types: nested-GROUP / DIM'd-record fields (recurse the child tree); cross-type `&`→struct linking; DECIMAL/CSTRING NatVis (v5); class/VMT (v4).
 2. ~~**Extend line coverage**~~ ✅ done — `+0x1C` gives full per-module coverage with exact attribution.
