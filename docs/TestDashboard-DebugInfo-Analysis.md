@@ -99,7 +99,7 @@ Blob base = file offset **`0xAF400`**, length **`0xD30C8`** (~864 KB). It begins
 | +0x20 | `0x474AC` | **symbol-name string pool** (bounds the +0x1C table) |
 | +0x24 | `36` | module count |
 | +0x28 | … | module backref array (one u32 per module) |
-| +0x2C | … | **typed symbol tree** — globals/file-fields/locals with offsets, type codes, sizes, parent/child (see CA-Debugger §+0x2C). Aligns with the OMF `0xD3` token vocabulary (§5.6 / §6.5). **Decoded:** tag-04 records (`tag\|u32 link\|u32 nameRef\|u32 rva\|u32 backref\|typeinfo`); `linkBase = mode(recOff−link)` ≈ `tbl2C−0x12`; tag-04 with a non-`.text` rva = a **static data global** (`src/tswd/tswd_symbols.py` → `S_GDATA32`). The tag-0C member/child tree (GROUP field breakdown) is **not yet decoded** — child-pointer base convention unsolved. |
+| +0x2C | … | **typed symbol tree** — globals/file-fields/locals with offsets, type codes, sizes, parent/child (see CA-Debugger §+0x2C). Aligns with the OMF `0xD3` token vocabulary (§5.6 / §6.5). **Fully decoded** (`src/tswd/tswd_symbols.py`): tag-04 record = `tag\|u32 link\|u32 nameRef\|u32 rva\|u32 backref\|typeinfo`; `linkBase = mode(recOff−link)` ≈ `tbl2C−0x12`; tag-04 with a non-`.text` rva = a **static data global** → `S_GDATA32`. **Child tree CRACKED:** a GROUP's typeinfo `00 08 <u32 size> <u32 count> <u32 childptr×count>` locates each tag-0C field at **`child_abs = tbl2C + childptr`** (declaration order); tag-0C = `0C\|link\|nameRef\|i32 offset\|u32 parent(=parent's link)\|typeinfo`. Field type from the typeinfo code byte (0x11 int, 0x18 string, 0x16 ref, …); field **byte size from the offset gap** to the next field. Verified: `COLORMAP` → `COLOR` LONG@0, `TEXT`/`TEXTKEY` STRING(25)@4/@29 (=54). |
 
 ### 3.1 Source file-name table (`+0xC8`)
 

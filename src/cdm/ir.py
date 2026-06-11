@@ -42,15 +42,41 @@ from tswd.tswd_symbols import read_globals             # noqa: E402
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def build_globals(exe: str, pe) -> list:
-    """Static-data globals from the TSWD +0x2C tree -> S_GDATA32 IR entries.
+def _member_typeref(code: int, size: int):
+    """Clarion +0x2C field type-code (same vocabulary as the OMF 0xD3, §5.6) +
+    byte size -> CodeView IR type-ref."""
+    if code == 0x11:                                   # signed int
+        return {"prim": {1: "i1", 2: "i2", 4: "i4"}.get(size, "i4")}
+    if code == 0x12:                                   # unsigned int / BYTE
+        return {"prim": {1: "byte", 2: "u2", 4: "u4"}.get(size, "u4")}
+    if code in (0x13, 0x25):                            # IEEE / MS-binary float
+        return {"prim": "r4" if size == 4 else "r8"}
+    if code == 0x14:                                   # char
+        return {"prim": "char"}
+    if code == 0x18:                                   # STRING/CSTRING/PSTRING
+        return {"array": {"count": size, "elem": {"prim": "char"}}}
+    if code == 0x16:                                   # & reference
+        return {"ptr": None}
+    # DECIMAL (0x23/0x24), nested GROUP (0x08), VMT (0x10), unknown -> byte blob
+    return {"array": {"count": size, "elem": {"prim": "byte"}}}
 
-    v2b: emit name + address + faithful size (typed as array[size] of byte).
-    Member breakdown for GROUP/RECORD globals is deferred (the +0x2C child-tree
-    base convention is unsolved — see tswd_symbols). Data globals only (rva not
-    in a code section); deduped by (seg, off, name).
+
+def _byte_blob(size: int):
+    return {"array": {"count": max(size, 1), "elem": {"prim": "byte"}}}
+
+
+def build_globals(exe: str, pe, type_names: set) -> tuple:
+    """Static-data globals from the TSWD +0x2C tree -> S_GDATA32 IR entries,
+    plus a struct type per GROUP/RECORD global whose members fully decoded.
+
+    GROUP globals reference a real LF_STRUCTURE (members at byte-exact offsets,
+    from the +0x2C tag-0C child tree); everything else is typed array[size] of
+    byte (faithful name+address+size). Data globals only (rva not in a code
+    section); deduped by (seg, off, name). `type_names` = already-used type
+    names (OMF types) to avoid struct-name collisions.
     """
-    out, seen = [], set()
+    globals_out, gtypes, seen = [], [], set()
+    used = set(type_names)
     for g in read_globals(exe):
         so = pe.va_to_seg_off(pe.image_base + g.rva)
         if so is None or pe.sections[so[0] - 1].is_code:
@@ -60,10 +86,19 @@ def build_globals(exe: str, pe) -> list:
         if key in seen:
             continue
         seen.add(key)
-        sz = max(g.size, 1)
-        out.append({"seg": seg, "off": off, "name": g.name,
-                    "type": {"array": {"count": sz, "elem": {"prim": "byte"}}}})
-    return out
+        if g.members and g.name not in used:
+            used.add(g.name)
+            gtypes.append({
+                "name": g.name, "kind": "struct", "size": g.size,
+                "members": [{"name": m.name, "offset": m.offset,
+                             "type": _member_typeref(m.code, m.size)}
+                            for m in g.members],
+            })
+            tref = {"struct": g.name}
+        else:
+            tref = _byte_blob(g.size)
+        globals_out.append({"seg": seg, "off": off, "name": g.name, "type": tref})
+    return globals_out, gtypes
 
 
 def build_types(obj: str) -> list:
@@ -121,9 +156,11 @@ def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
                      for s in pe.sections],
         "publics": [], "modules": [], "types": [], "globals": [],
     }
-    ir["globals"] = build_globals(exe, pe)
     if obj:
         ir["types"] = build_types(obj)
+    # data globals + per-GROUP struct types (named to avoid colliding with OMF types)
+    ir["globals"], gtypes = build_globals(exe, pe, {t["name"] for t in ir["types"]})
+    ir["types"].extend(gtypes)
 
     for p in pubs:
         so = pe.va_to_seg_off(p.va)

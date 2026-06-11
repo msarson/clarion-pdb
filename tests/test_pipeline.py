@@ -218,6 +218,13 @@ def test_codeview_ir():
     ve = next((g for g in ir["globals"] if g["name"] == "VMT$ERRORCLASS"), None)
     assert ve and (ve["seg"], ve["off"]) == (2, 7932), \
         f"VMT$ERRORCLASS global addr: {ve}"
+    # GROUP globals carry a real struct type (members from the +0x2C child tree)
+    cmg = next((g for g in ir["globals"] if g["name"] == "COLORMAP"), None)
+    assert cmg and cmg["type"] == {"struct": "COLORMAP"}, f"COLORMAP global type: {cmg}"
+    cmt = next((t for t in ir["types"] if t["name"] == "COLORMAP"), None)
+    assert cmt and cmt["size"] == 54 and len(cmt["members"]) == 3, "COLORMAP struct"
+    off = {m["name"]: m["offset"] for m in cmt["members"]}
+    eq((off["COLOR"], off["TEXT"], off["TEXTKEY"]), (0, 4, 29), "COLORMAP member offsets")
 
 
 # ---- v2: types (OMF 0xD3 decoder -> IR -> TPI) ------------------------------
@@ -266,6 +273,12 @@ def test_tswd_data_globals():
     assert ve and ve.rva == 0x8BEFC, f"VMT$ERRORCLASS rva: {ve}"  # VA 0x48BEFC
     cm = gs.get("COLORMAP")
     assert cm and cm.size == 54 and cm.kind == 0x08, f"COLORMAP: {cm}"
+    # +0x2C tag-0C child tree: COLORMAP = COLOR LONG@0, TEXT/TEXTKEY STRING(25)
+    mm = {m.name: m for m in cm.members}
+    eq(len(cm.members), 3, "COLORMAP field count")
+    eq((mm["COLOR"].offset, mm["COLOR"].code, mm["COLOR"].size), (0, 0x11, 4), "COLOR")
+    eq((mm["TEXT"].offset, mm["TEXT"].code, mm["TEXT"].size), (4, 0x18, 25), "TEXT")
+    eq(mm["TEXTKEY"].offset, 29, "TEXTKEY offset")
 
 
 @test
@@ -296,6 +309,14 @@ def test_e2e_globals_in_pdb():
     m = _re.search(r"S_GDATA32 \[size = \d+\] `VMT\$ERRORCLASS`\s*\n\s*type = .*?addr = (\d+):(\d+)", d)
     assert m and (int(m.group(1)), int(m.group(2))) == (2, 7932), \
         "VMT$ERRORCLASS global address"
+    # COLORMAP global is typed with a named struct (not a bare byte array)
+    assert _re.search(r"S_GDATA32 \[size = \d+\] `COLORMAP`\s*\n\s*type = 0x[0-9A-F]+ \(COLORMAP\)", d), \
+        "COLORMAP global not typed as struct COLORMAP"
+    # and that struct carries the byte-exact members from the +0x2C child tree
+    t = subprocess.run([tool("llvm-pdbutil"), "dump", "-types", pdb],
+                       capture_output=True, text=True).stdout
+    assert _re.search(r"LF_STRUCTURE \[size = \d+\] `COLORMAP`[\s\S]*?sizeof 54", t), "COLORMAP struct/size"
+    assert "name = `TEXTKEY`, Type = 0x" in t and "offset = 29" in t, "COLORMAP.TEXTKEY @29"
     shutil.rmtree(out, ignore_errors=True)
 
 

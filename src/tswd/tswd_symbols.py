@@ -39,11 +39,20 @@ from tswd.tswd_lines import _find_blob   # noqa: E402
 
 
 @dataclass
+class Member:
+    name: str
+    offset: int
+    code: int          # Clarion type-code byte (0x11 signed, 0x18 string, ...)
+    size: int          # byte size (derived from the offset gap to the next field)
+
+
+@dataclass
 class GlobalSym:
     name: str
     rva: int
     size: int
     kind: int          # type-code byte from the +0x2C type info
+    members: list       # list[Member] for GROUP/RECORD globals (kind 0x08), else []
 
 
 def _toc(blob: bytes):
@@ -63,6 +72,7 @@ def read_globals(exe_path: str) -> list[GlobalSym]:
     n = len(blob)
 
     def u32(o): return struct.unpack_from("<I", blob, o)[0]
+    def i32(o): return struct.unpack_from("<i", blob, o)[0]
 
     def name_of(rel):
         if not (1 <= rel < poolLen):
@@ -71,6 +81,34 @@ def read_globals(exe_path: str) -> list[GlobalSym]:
         e = blob.index(0, s)
         nm = blob[s:e].decode("latin1", "replace")
         return nm if nm and all(0x20 <= ord(c) < 0x7F for c in nm) else None
+
+    def code_at(t):
+        # type info @+17: aggregate '00 <kind> ...' else '<kind> ...'
+        return blob[t + 18] if blob[t + 17] == 0x00 else blob[t + 17]
+
+    def group_members(o, gsize):
+        """Walk a GROUP's tag-0C children: child_abs = tbl2C + childptr (declaration
+        order). Field byte size derived from the offset gap to the next field."""
+        count = u32(o + 23)
+        raw = []                                   # (name, offset, code)
+        for k in range(count):
+            t = tbl2C + u32(o + 27 + 4 * k)
+            if not (tbl2C <= t < tbl34) or blob[t] != 0x0C:
+                continue
+            nm = name_of(u32(t + 5))
+            if nm is None:
+                continue
+            raw.append((nm, i32(t + 9), code_at(t)))
+        # only trust a fully-resolved flat group (every claimed child decoded to a
+        # named tag-0C field); partial/DIM'd aggregates fall back to a byte blob.
+        if len(raw) != count or count == 0:
+            return []
+        raw.sort(key=lambda r: r[1])               # by offset
+        members = []
+        for i, (nm, off, code) in enumerate(raw):
+            nxt = raw[i + 1][1] if i + 1 < len(raw) else gsize
+            members.append(Member(nm, off, code, max(1, nxt - off)))
+        return members
 
     # recover linkBase = mode of (off - link) over plausible tag-04/0C records
     votes = Counter()
@@ -97,7 +135,8 @@ def read_globals(exe_path: str) -> list[GlobalSym]:
             else:
                 kind = blob[o + 17]
                 size = u32(o + 18)
-            out.append(GlobalSym(name, rva, size, kind))
+            members = group_members(o, size) if (blob[o+17] == 0x00 and kind == 0x08) else []
+            out.append(GlobalSym(name, rva, size, kind, members))
         o += 1
     return out
 
@@ -116,6 +155,12 @@ if __name__ == "__main__":
         if so and not pe.sections[so[0] - 1].is_code:
             data_g.append((g, so))
     print(f"tag-04 records: {len(gs)}   data globals: {len(data_g)}")
+    groups = [g for g, _ in data_g if g.members]
+    print(f"group globals with members: {len(groups)}")
     for g, so in data_g[:16]:
         print(f"  {g.name:32} {pe.sections[so[0]-1].name:8} +{so[1]:#08x} "
-              f"size={g.size} kind=0x{g.kind:02x}")
+              f"size={g.size} kind=0x{g.kind:02x} members={len(g.members)}")
+    for g in groups[:3]:
+        print(f"\n  {g.name} (size={g.size}):")
+        for m in g.members:
+            print(f"     +{m.offset:<5} {m.name:24} code=0x{m.code:02x} size={m.size}")
