@@ -255,8 +255,16 @@ The spike emitter **cannot make lines or procedures resolve** in a debugger/symb
 - **Reserve `kSpecialStreamCount` MSF streams** after `initialize()` (`getMsfBuilder().addStream(0)` ×5) — the missing step that caused `commit()` "stream too short". Found by diffing against LLVM 18.1.6's own `yaml2pdb` source.
 - Publics via `addPublicSymbols(vector<BulkPublic>)`; source files via `DbiStreamBuilder::addModuleSourceFile`; lines/checksums via a shared `DebugStringTableSubsection` + `getStringTableBuilder().setStrings(...)`.
 
+### ✅ v2 (types) WORKING — Clarion GROUP/QUEUE → `LF_STRUCTURE`, byte-exact, resolves in `llvm-pdbutil`.
+
+- **OMF `0xD3` grammar fully reverse-engineered** (analysis doc §6.5) and decoded in `src/omf/d3_decoder.py`: member records (`0c <off> <name> <typedesc>`), self-delimiting type descriptors (scalar `06`/decimal `07`/string+array `0e 0f …`), and aggregate leaves (`0a 08 <size>`, named GROUP vs anonymous `,TYPE` QUEUE). Validated **byte-exact** against the `TestDashboard001.clw` calibration structs (BarWrap 184, PieWrap 124, BarRowQ/PieRowQ row queues — every offset/size/element type matches).
+- **IR carries types:** `src/cdm/ir.py` `build_ir(exe, map, obj)` mines one module's `.obj` into a `types[]` section (94 structs for `TestDashboard001.obj`). Type-refs: `{prim}` / `{array}` / `{ptr}` / `{struct}`. STRING(n)→`array[n] of char`, DECIMAL→layout-faithful `u8[size]` (NatVis pretty-print deferred to v5), `&`→`void*` (cross-type linking deferred).
+- **C++ emitter builds TPI:** `pdb_emit.cpp` resolves type-refs via `AppendingTypeTableBuilder` (`LF_STRUCTURE`+`LF_FIELDLIST`/`LF_MEMBER`, `LF_ARRAY` incl. nested `DIM`, `LF_POINTER`), hashes each record with `hashTypeRecord` (R1) and adds to `TpiStreamBuilder`.
+- **Verified:** `llvm-pdbutil dump -types` reads back `BARWRAP` (sizeof 184) with `LABELKEY@0`, `SERIESKEYS@60` (nested `LF_ARRAY[2]` of `LF_ARRAY[60]` char), `ROWS@180`; row queue `CLIENT@0/INVVALUE@60/PROFIT@68`. Whole PDB sound (`Has Types: true, no conflicting types`). Tests: `tests/test_pipeline.py` **8/8** (added `test_d3_decoder_types`, `test_e2e_types_in_pdb`).
+- **Scope (v2a, "prove pipeline first"):** emits the app's named GROUPs/QUEUEs + row queues from one `.obj`; refs render as `void*`; no `S_GDATA32` typed globals yet.
+
 **Remaining (polish, not blockers):**
-1. **v2 types** — `0xD3` decoder → `LF_*` via `TypeTableBuilder` (the writer carries TPI now).
+1. ~~**v2 types**~~ ✅ done (above). Next within types: cross-type `&`→struct linking; typed globals (`S_GDATA32`); DECIMAL/CSTRING NatVis (v5); class/VMT (v4); decode all modules' `.obj`, not just one.
 2. **Extend line coverage** — only 8 modules have lines so far (LT1); locate the other modules' line data.
 3. **GUID handling** — make the emitter's RSDS GUID a flag / derive per-build (currently fixed, matches `rsds_patch` default).
 4. **Package** as a single self-contained exe (friction tenet); wire `ir.py` → emitter → `rsds_patch` into one `clarion-pdb <exe>` command + add an e2e test that asserts line *resolution* (not just data).

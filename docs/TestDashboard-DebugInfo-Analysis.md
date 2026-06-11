@@ -463,6 +463,40 @@ TopSpeed compiler
 
 > **Converter note:** the per-module OMF objects are arguably an *easier* source for a PDB emitter than the linked `TSWD` blob — `LINNUM32` (lines) and `PUBDEF32` (publics) are already standard, parseable OMF, and the `0xD3` records carry the same type/member/method information per-module with local offsets, before the linker flattens and relocates everything.
 
+### 6.5 OMF `0xD3` aggregate/member grammar — FULLY DECODED ✅
+
+Decoded against `TestDashboard001.obj` (concatenate every `0xD3` COMENT payload in record order; the grammar spans COMENT boundaries). Validated byte-exact against the known `TestDashboard001.clw` declarations — every offset, size, and element type matched.
+
+**Type descriptor** (a self-delimiting leaf; recursive):
+
+| Form | Bytes | Meaning |
+|---|---|---|
+| scalar | `06 <token:1> <size:LE32>` | int/float/ref/char by token (§5.6); e.g. `06 11 04 00 00 00` = LONG |
+| packed decimal | `07 <token:1> <size:LE32> <places:1>` | `07 23 08 00 00 00 02` = DECIMAL(15,2): size 8, scale 2 |
+| string/array | `06 18 <size:LE32>` **followed by** an array descriptor | char count in `size`; descriptor below |
+| array descriptor | `0e 0f <idxsize:LE32> <count:LE32> <lobound:LE32> <indextype:desc> <elemtype:desc>` | `elemtype` recurses (nested array for `DIM`); element `06 14 01 00 00 00` = char (token `0x14`, size 1) |
+
+`STRING(60)` → `06 18 3c..` + `0e 0f 04 00 00 00 | 3c 00 00 00 | 01 00 00 00 | 06 11 04.. | 06 14 01..` (60 chars, lobound 1, LONG index, char element). `STRING(60),DIM(2)` (120 bytes) → outer `count=2` array whose `elemtype` is the `STRING(60)` leaf above (nested).
+
+**Member record:** `0c <offset:LE32> <NAME\0> <type-descriptor>`
+
+```
+0c 3c 00 00 00 'INVVALUE' 00  07 23 08 00 00 00 02   → INVVALUE @60, DECIMAL(15,2)
+0c 28 00 00 00 'CNT' 00       06 11 04 00 00 00       → CNT @40, LONG
+0c 3c 00 00 00 'SERIESKEYS'00 06 18 78 00 00 00 0e..  → SERIESKEYS @60, STRING[2][60]
+```
+
+(The byte immediately *before* each `0c`/aggregate — `0x0a/0x0d/0x0e/0x0f/0x11/0x18…` — is a per-record discriminator/length tag, not yet fully characterised; the decoder keys off `0c`+typedesc and does not depend on it.)
+
+**Aggregate (struct) leaf:** `0a 08 <total-size:LE32> <ptr:LE32>`, with the members emitted **after** it in stream order.
+
+- **Named GROUP** = `<NAME\0> 06 16 04 00 00 00 0a 08 <total-size:LE32> <ptr>`:
+  `BARWRAP` → `08 b8..` = **184** (60 + 120 + 4) ✅; `PIEWRAP` → `08 7c..` = **124** ✅.
+- **Anonymous `,TYPE` QUEUE** (e.g. `BarRowQ`, `PieRowQ`) — **no name string** is emitted; just `0a 08 <size>` + members. `PieRowQ` → `08 2c..` = **44** (40 + 4) ✅. A queue's member run ends with internal-field trailer `02 09 02 09 13 04 04 <off> ff ff ff 00 00 00 00`. Such types must be named synthetically (or after the referencing `&` member) when emitted to CodeView.
+- The trailing `<ptr:LE32>` (`…e3 6f 00`) is a back-reference (name/type-table pointer in the linked image); not resolvable from the `.obj` alone and not required for member layout.
+
+This is sufficient to emit `LF_STRUCTURE`/`LF_FIELDLIST`/`LF_MEMBER` (+ `LF_ARRAY` for strings, `LF_POINTER` for `&` refs) with byte-exact offsets. Implemented in `src/omf/d3_decoder.py`.
+
 ---
 
 ## 7. Sufficiency for Microsoft PDB Generation

@@ -17,6 +17,9 @@
 
 #include "llvm/DebugInfo/CodeView/AppendingTypeTableBuilder.h"
 #include "llvm/DebugInfo/CodeView/CodeView.h"
+#include "llvm/DebugInfo/CodeView/ContinuationRecordBuilder.h"
+#include "llvm/DebugInfo/CodeView/TypeRecord.h"
+#include "llvm/DebugInfo/PDB/Native/TpiHashing.h"
 #include "llvm/DebugInfo/CodeView/DebugChecksumsSubsection.h"
 #include "llvm/DebugInfo/CodeView/DebugLinesSubsection.h"
 #include "llvm/DebugInfo/CodeView/DebugStringTableSubsection.h"
@@ -38,6 +41,9 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+#include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -70,13 +76,45 @@ struct IrPublic { uint16_t Seg; uint32_t Off; std::string Name; bool Code; };
 struct IrProc { uint16_t Seg; uint32_t Off, Size; std::string Name; };
 struct IrLine { uint16_t Seg; uint32_t Off; uint32_t Line; };
 struct IrModule { std::string File; std::vector<IrProc> Procs; std::vector<IrLine> Lines; };
+// Type-ref tree (mirrors the JSON <typeref> in src/cdm/ir.py).
+struct IrTypeRef {
+  enum K { KPrim, KArray, KPtr, KStruct } Kind = KPtr;
+  std::string Prim, StructName;
+  uint32_t Count = 0;
+  std::shared_ptr<IrTypeRef> Elem;   // Array element / Ptr target (null => void)
+};
+struct IrMember { std::string Name; uint32_t Offset; IrTypeRef Type; };
+struct IrType { std::string Name; uint32_t Size; std::vector<IrMember> Members; };
 struct Ir {
   std::string Machine;
   uint64_t ImageBase;
   std::vector<IrSection> Sections;
   std::vector<IrPublic> Publics;
   std::vector<IrModule> Modules;
+  std::vector<IrType> Types;
 };
+
+IrTypeRef parseTypeRef(json::Object *O) {
+  IrTypeRef R;
+  if (auto S = O->getString("prim")) {
+    R.Kind = IrTypeRef::KPrim; R.Prim = S->str(); return R;
+  }
+  if (auto *A = O->getObject("array")) {
+    R.Kind = IrTypeRef::KArray;
+    R.Count = (uint32_t)A->getInteger("count").value_or(0);
+    R.Elem = std::make_shared<IrTypeRef>(parseTypeRef(A->getObject("elem")));
+    return R;
+  }
+  if (auto S = O->getString("struct")) {
+    R.Kind = IrTypeRef::KStruct; R.StructName = S->str(); return R;
+  }
+  // "ptr": value may be null (void*) or a nested typeref object.
+  R.Kind = IrTypeRef::KPtr;
+  if (json::Value *PV = O->get("ptr"))
+    if (json::Object *PO = PV->getAsObject())
+      R.Elem = std::make_shared<IrTypeRef>(parseTypeRef(PO));
+  return R;
+}
 
 Ir loadIr(StringRef Path) {
   auto Buf = MemoryBuffer::getFile(Path);
@@ -124,6 +162,23 @@ Ir loadIr(StringRef Path) {
                            (uint32_t)*L->getInteger("line")});
     }
     I.Modules.push_back(std::move(Mod));
+  }
+  if (json::Array *TA = O->getArray("types")) {
+    for (json::Value &TV : *TA) {
+      json::Object *T = TV.getAsObject();
+      IrType Ty;
+      Ty.Name = T->getString("name")->str();
+      Ty.Size = (uint32_t)T->getInteger("size").value_or(0);
+      for (json::Value &MV : *T->getArray("members")) {
+        json::Object *M = MV.getAsObject();
+        IrMember Mm;
+        Mm.Name = M->getString("name")->str();
+        Mm.Offset = (uint32_t)M->getInteger("offset").value_or(0);
+        Mm.Type = parseTypeRef(M->getObject("type"));
+        Ty.Members.push_back(std::move(Mm));
+      }
+      I.Types.push_back(std::move(Ty));
+    }
   }
   return I;
 }
@@ -174,9 +229,91 @@ int main(int Argc, char **Argv) {
   Info.setSignature(0);
   Info.addFeature(PdbRaw_FeatureSig::VC140);
 
-  // ---- empty TPI / IPI (types arrive in v2) -------------------------------
+  // ---- TPI types (v2: Clarion GROUP/QUEUE -> LF_STRUCTURE) -----------------
   Builder.getTpiBuilder().setVersionHeader(PdbTpiV80);
   Builder.getIpiBuilder().setVersionHeader(PdbTpiV80);
+
+  AppendingTypeTableBuilder TTB(Alloc);
+  std::map<std::string, TypeIndex> StructMap;
+
+  std::function<uint64_t(const IrTypeRef &)> sizeOf =
+      [&](const IrTypeRef &R) -> uint64_t {
+    switch (R.Kind) {
+    case IrTypeRef::KPrim: {
+      const std::string &p = R.Prim;
+      if (p == "char" || p == "byte" || p == "i1") return 1;
+      if (p == "i2" || p == "u2") return 2;
+      if (p == "r8") return 8;
+      return 4;
+    }
+    case IrTypeRef::KArray: return (uint64_t)R.Count * (R.Elem ? sizeOf(*R.Elem) : 1);
+    case IrTypeRef::KPtr: return 4;
+    case IrTypeRef::KStruct: return 0;
+    }
+    return 0;
+  };
+
+  std::function<TypeIndex(const IrTypeRef &)> resolve =
+      [&](const IrTypeRef &R) -> TypeIndex {
+    switch (R.Kind) {
+    case IrTypeRef::KPrim: {
+      const std::string &p = R.Prim;
+      if (p == "char") return TypeIndex(SimpleTypeKind::NarrowCharacter);
+      if (p == "i1")   return TypeIndex(SimpleTypeKind::SignedCharacter);
+      if (p == "byte") return TypeIndex(SimpleTypeKind::Byte);
+      if (p == "i2")   return TypeIndex(SimpleTypeKind::Int16Short);
+      if (p == "u2")   return TypeIndex(SimpleTypeKind::UInt16Short);
+      if (p == "i4")   return TypeIndex(SimpleTypeKind::Int32);
+      if (p == "u4")   return TypeIndex(SimpleTypeKind::UInt32);
+      if (p == "r4")   return TypeIndex(SimpleTypeKind::Float32);
+      if (p == "r8")   return TypeIndex(SimpleTypeKind::Float64);
+      return TypeIndex(SimpleTypeKind::UInt32);
+    }
+    case IrTypeRef::KPtr: {
+      if (!R.Elem) return TypeIndex::VoidPointer32();
+      PointerRecord PR(resolve(*R.Elem), PointerKind::Near32,
+                       PointerMode::Pointer, PointerOptions::None, 4);
+      return TTB.writeLeafType(PR);
+    }
+    case IrTypeRef::KArray: {
+      TypeIndex Et = R.Elem ? resolve(*R.Elem)
+                            : TypeIndex(SimpleTypeKind::NarrowCharacter);
+      ArrayRecord AR(Et, TypeIndex(SimpleTypeKind::UInt32), sizeOf(R), "");
+      return TTB.writeLeafType(AR);
+    }
+    case IrTypeRef::KStruct: {
+      auto It = StructMap.find(R.StructName);
+      return It != StructMap.end() ? It->second : TypeIndex::VoidPointer32();
+    }
+    }
+    return TypeIndex::None();
+  };
+
+  for (const IrType &T : I.Types) {
+    ContinuationRecordBuilder CRB;
+    CRB.begin(ContinuationRecordKind::FieldList);
+    for (const IrMember &M : T.Members) {
+      DataMemberRecord DMR(MemberAccess::Public, resolve(M.Type), M.Offset, M.Name);
+      CRB.writeMemberType(DMR);
+    }
+    TypeIndex FieldList = TTB.insertRecord(CRB);
+    ClassRecord CR(TypeRecordKind::Struct, (uint16_t)T.Members.size(),
+                   ClassOptions::None, FieldList, TypeIndex(), TypeIndex(),
+                   T.Size, T.Name, /*UniqueName=*/"");
+    StructMap[T.Name] = TTB.writeLeafType(CR);
+  }
+
+  // Push the serialized type records into the TPI stream with correct hashes
+  // (R1: never hand-roll TPI hashes — derive them from the record bytes).
+  {
+    TpiStreamBuilder &Tpi = Builder.getTpiBuilder();
+    for (ArrayRef<uint8_t> Rec : TTB.records()) {
+      CVType CVT(Rec);
+      auto Hash = hashTypeRecord(CVT);
+      must(Hash.takeError());
+      Tpi.addTypeRecord(Rec, *Hash);
+    }
+  }
 
   // ---- DBI stream ---------------------------------------------------------
   DbiStreamBuilder &Dbi = Builder.getDbiBuilder();

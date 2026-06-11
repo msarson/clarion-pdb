@@ -37,6 +37,8 @@ SAMPLES = os.environ.get(
 EXE = os.path.join(SAMPLES, "TestDashboard.exe")
 MAP = os.path.join(SAMPLES, "map", "debug", "TestDashboard.MAP")
 OBJ = os.path.join(SAMPLES, "obj", "debug", "ABERROR.obj")
+OBJ001 = os.path.join(SAMPLES, "obj", "debug", "TestDashboard001.obj")  # calibration structs
+EMIT = os.path.join(ROOT, "build", "backend", "Release", "clarion-pdb-emit.exe")
 
 
 def find_llvm_bin():
@@ -208,6 +210,71 @@ def test_codeview_ir():
     # spot-check a known proc + a known line module
     st = next((m for m in ir["modules"] if m["file"] == "StringTheory.clw"), None)
     assert st and len(st["lines"]) > 1000, "StringTheory lines present in IR"
+
+
+# ---- v2: types (OMF 0xD3 decoder -> IR -> TPI) ------------------------------
+@test
+def test_d3_decoder_types():
+    """The OMF 0xD3 decoder recovers GROUP/QUEUE member layout byte-exact
+    (ground truth: TestDashboard001.clw calibration structs)."""
+    if not os.path.isfile(OBJ001):
+        raise Skip("TestDashboard001.obj not found")
+    from omf.d3_decoder import decode_module
+    aggs, _ = decode_module(OBJ001)
+
+    def by_members(names):
+        want = set(names)
+        for a in aggs:
+            if {m.name for m in a.members} == want:
+                return {m.name: m for m in a.members}, a
+        return None, None
+
+    # named GROUP: BarWrap (labelKey STRING(60)@0, seriesKeys STRING(60)DIM(2)@60, rows &@180)
+    bw = next((a for a in aggs if a.name == "BARWRAP"), None)
+    assert bw and bw.size == 184, "BARWRAP size 184"
+    m = {x.name: x for x in bw.members}
+    eq(m["LABELKEY"].offset, 0, "BarWrap.labelKey offset")
+    eq((m["SERIESKEYS"].offset, m["SERIESKEYS"].type.size), (60, 120), "BarWrap.seriesKeys")
+    eq(m["ROWS"].offset, 180, "BarWrap.rows offset")
+
+    # anonymous ,TYPE queue: BarRowQ (client@0, invValue DECIMAL@60, profit DECIMAL@68)
+    mm, q = by_members(["CLIENT", "INVVALUE", "PROFIT"])
+    assert mm, "BarRowQ row-queue decoded"
+    eq((mm["CLIENT"].offset, mm["CLIENT"].type.size), (0, 60), "BarRowQ.client")
+    eq((mm["INVVALUE"].offset, mm["INVVALUE"].type.kind, mm["INVVALUE"].type.size),
+       (60, "decimal", 8), "BarRowQ.invValue DECIMAL(15,2)")
+    eq(mm["PROFIT"].offset, 68, "BarRowQ.profit offset")
+
+
+@test
+def test_e2e_types_in_pdb():
+    """v2 end-to-end: IR-with-types -> C++ PDBFileBuilder emitter -> TPI that
+    llvm-pdbutil reads back with correct struct layout."""
+    if not LLVM:
+        raise Skip("LLVM tools not found")
+    if not os.path.isfile(EMIT):
+        raise Skip("clarion-pdb-emit.exe not built")
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP) and os.path.isfile(OBJ001)):
+        raise Skip("samples not found")
+    import json
+    out = tempfile.mkdtemp(prefix="clarionpdb_t_")
+    irf = os.path.join(out, "td.ir.json")
+    pdb = os.path.join(out, "td.types.pdb")
+    ir = build_ir(EXE, MAP, OBJ001)
+    assert len(ir["types"]) > 50, f"expected many types, got {len(ir['types'])}"
+    json.dump(ir, open(irf, "w"))
+
+    r = subprocess.run([EMIT, irf, "-o", pdb], capture_output=True, text=True)
+    assert os.path.isfile(pdb), f"pdb not emitted: {r.stderr[-300:]}"
+
+    d = subprocess.run([tool("llvm-pdbutil"), "dump", "-types", pdb],
+                       capture_output=True, text=True).stdout
+    assert "`BARWRAP`" in d, "BARWRAP struct missing from TPI"
+    assert "sizeof 184" in d, "BARWRAP wrong size"
+    # member offsets land correctly through the round-trip
+    assert "name = `SERIESKEYS`" in d and "offset = 60" in d, "SERIESKEYS member"
+    assert "name = `ROWS`" in d and "offset = 180" in d, "ROWS member at 180"
+    shutil.rmtree(out, ignore_errors=True)
 
 
 # ---- runner -----------------------------------------------------------------

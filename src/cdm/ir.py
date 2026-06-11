@@ -15,12 +15,18 @@ IR shape (JSON):
   "publics":  [ {"seg": 1, "off": 5812, "name": "...", "code": true}, ... ],
   "modules":  [ {"file": "StringTheory.clw",
                  "procs": [ {"seg":1, "off":..., "size":..., "name":"..."} ],
-                 "lines": [ {"seg":1, "off":..., "line":161} ] }, ... ]
+                 "lines": [ {"seg":1, "off":..., "line":161} ] }, ... ],
+  "types":    [ {"name":"BARWRAP", "kind":"struct", "size":184,
+                 "members":[ {"name":"LABELKEY", "offset":0,
+                              "type": <typeref>}, ... ]}, ... ]
 }
+A <typeref> is one of: {"prim":<char|i1|i2|i4|byte|u2|u4|r4|r8>},
+{"array":{"count":N,"elem":<typeref>}}, {"ptr":<typeref|null>}, {"struct":<name>}.
 All addresses are section-relative (seg = 1-based PE section, off = offset in it).
 """
 from __future__ import annotations
 import os
+import re
 import sys
 import json
 
@@ -28,6 +34,35 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ))
 from pe.pe_sections import read_pe              # noqa: E402
 from map.map_reader import read_map              # noqa: E402
 from tswd.tswd_lines import read_tswd            # noqa: E402
+from omf.d3_decoder import decode_module, struct_ir  # noqa: E402
+
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def build_types(obj: str) -> list:
+    """Mine struct/group/queue types from one module's OMF 0xD3 records.
+
+    v2a ('prove pipeline first'): emit self-contained aggregates whose members
+    are all valid identifiers (filters decoder garbage); references render as
+    void* until cross-type linking lands. Deduped by emitted name.
+    """
+    aggs, _ = decode_module(obj)
+    out, seen = [], set()
+    anon = 0
+    for a in aggs:
+        if len(a.members) < 2:
+            continue
+        if not all(_IDENT.match(m.name) for m in a.members):
+            continue
+        name = a.name if _IDENT.match(a.name) else None
+        if name is None:
+            anon += 1
+            name = f"clarion_anon_{anon}"
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append(struct_ir(a, name))
+    return out
 
 
 def _seg_to_source(name: str, source_files: list) -> str:
@@ -38,7 +73,7 @@ def _seg_to_source(name: str, source_files: list) -> str:
     return name
 
 
-def build_ir(exe: str, mapf: str) -> dict:
+def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
     pe = read_pe(exe)
     pubs, segs = read_map(mapf)
     source_files, entries = read_tswd(exe)
@@ -57,8 +92,10 @@ def build_ir(exe: str, mapf: str) -> dict:
                       "rawsize": s.rawsize, "rawptr": s.rawptr,
                       "characteristics": s.characteristics, "code": s.is_code}
                      for s in pe.sections],
-        "publics": [], "modules": [],
+        "publics": [], "modules": [], "types": [],
     }
+    if obj:
+        ir["types"] = build_types(obj)
 
     for p in pubs:
         so = pe.va_to_seg_off(p.va)
@@ -116,10 +153,12 @@ if __name__ == "__main__":
     mapf = sys.argv[2] if len(sys.argv) > 2 else f"{base}/map/debug/TestDashboard.MAP"
     out = sys.argv[3] if len(sys.argv) > 3 else \
         r"F:/Playground/DiscoverClarion/clarion-pdb/tests/spike/testdashboard.ir.json"
-    ir = build_ir(exe, mapf)
+    obj = sys.argv[4] if len(sys.argv) > 4 else f"{base}/obj/debug/TestDashboard001.obj"
+    ir = build_ir(exe, mapf, obj)
     json.dump(ir, open(out, "w"), indent=1)
     print("wrote", out)
     print(f"sections={len(ir['sections'])} publics={len(ir['publics'])} "
           f"modules={len(ir['modules'])} "
           f"procs={sum(len(m['procs']) for m in ir['modules'])} "
-          f"lines={sum(len(m['lines']) for m in ir['modules'])}")
+          f"lines={sum(len(m['lines']) for m in ir['modules'])} "
+          f"types={len(ir['types'])}")
