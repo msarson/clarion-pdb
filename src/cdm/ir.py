@@ -125,7 +125,9 @@ def build_globals(exe: str, pe, type_names: set) -> tuple:
             })
             tref = {"struct": g.name}
         else:
-            tref = _byte_blob(g.size)
+            # scalar/STRING/ref globals -> their real primitive (LONG, REAL, char
+            # array, &ref, …) from the +0x2C type code; VMT/unknown -> byte blob.
+            tref = _member_typeref(g.kind, g.size)
         globals_out.append({"seg": seg, "off": off, "name": g.name, "type": tref})
     return globals_out, gtypes
 
