@@ -47,18 +47,18 @@ def _local_typeref(code: int, target: int = 0, size: int = 0, places: int = 0):
     (target 0x18) is typed `char(*)[N]` — a pointer to the fixed N-char buffer —
     so the debugger shows the whole space-padded string (no NUL over-read); other
     refs stay void*."""
-    if code == 0x11:
-        return {"prim": "i4"}        # signed (LONG default)
-    if code == 0x12:
-        return {"prim": "byte"}      # unsigned/BYTE
-    if code in (0x13, 0x25):
-        return {"prim": "r8"}        # real
+    if code == 0x11:                                   # signed int (BYTE/SHORT/LONG width)
+        return {"prim": {1: "i1", 2: "i2", 4: "i4"}.get(size, "i4")}
+    if code == 0x12:                                   # unsigned int (BYTE/USHORT/ULONG)
+        return {"prim": {1: "byte", 2: "u2", 4: "u4"}.get(size, "u4")}
+    if code in (0x13, 0x25):                            # real (SREAL=4 / REAL=8)
+        return {"prim": "r4" if size == 4 else "r8"}
     if code == 0x14:
         return {"prim": "char"}
-    if code == 0x18 and size:        # inline STRING -> named Clarion_STRING_<n>
+    if code == 0x18 and size:        # inline STRING -> named Clarion_STRING_<n> (by value)
         return {"_str": size}
-    if code in (0x23, 0x24) and size:   # DECIMAL/PDECIMAL -> named Clarion_DECIMAL_<s>_<p>
-        return {"_dec": [size, places]}
+    if code in (0x23, 0x24) and size:   # DECIMAL (0x23) / PDECIMAL (0x24): different BCD layout
+        return {"_dec": [size, places, 1 if code == 0x24 else 0]}
     if code == 0x16 and target == 0x18 and size:   # &STRING -> struct-wrapped ref (no raw addr)
         return {"_strref": size}
     return {"ptr": None}             # other refs / groups -> void*
@@ -108,7 +108,7 @@ def _member_typeref(code: int, size: int):
     if code == 0x18:                                   # STRING/CSTRING/PSTRING
         return {"_str": size}
     if code in (0x23, 0x24):                            # DECIMAL/PDECIMAL (packed BCD)
-        return {"_dec": [size, 0]}                     # scale unknown in +0x2C -> 0
+        return {"_dec": [size, 0, 1 if code == 0x24 else 0]}   # scale unknown in +0x2C -> 0
     if code == 0x16:                                   # & reference
         return {"ptr": None}
     # nested GROUP (0x08), VMT (0x10), unknown -> byte blob
@@ -215,36 +215,47 @@ def _seg_to_source(name: str, source_files: list) -> str:
 # lowers each marker to a reference to a named LF_STRUCTURE wrapper, accumulates
 # the wrapper definitions, and generates a matching NatVis (embedded in the PDB).
 
-def _decimal_mag_expr(size: int) -> str:
-    """Unsigned magnitude (all digits as an integer) of a Clarion packed-decimal
-    `bcd[size]`, as a `long long` NatVis expression.
+def _decimal_parts(size: int, packed: bool):
+    """Return (magnitude-expr, negative-condition) NatVis expressions for a Clarion
+    packed-decimal `bcd[size]`. Two layouts, both verified against real values:
 
-    Clarion layout (confirmed against DECIMAL(7,2) = -123.45 -> bytes F0 01 23 45):
-    the HIGH nibble of byte 0 is the sign (0x0F = negative); the remaining
-    2*size-1 nibbles are the digits, most-significant first (byte0 low, then each
-    later byte high,low). `long long` keeps the digit*10^p products from
-    overflowing 32-bit. The decimal point + sign are applied by the caller using
-    pure integer arithmetic (no float -> no `-123.45000000000000` artefacts)."""
-    nd = 2 * size - 1
-    terms = [f"(long long)(bcd[0]&0xf)*{10 ** (nd - 1)}"]      # byte0 low = MSD
-    k = 1
-    for i in range(1, size):
-        terms.append(f"(long long)((bcd[{i}]>>4)&0xf)*{10 ** (nd - 1 - k)}")
-        k += 1
-        terms.append(f"(long long)(bcd[{i}]&0xf)*{10 ** (nd - 1 - k)}")
-        k += 1
-    return "(" + " + ".join(terms) + ")"
+      DECIMAL (0x23, sign-first; DECIMAL(7,2)=-123.45 -> F0 01 23 45):
+        sign  = HIGH nibble of byte 0 (0x0F = negative)
+        digits= byte0.low, then byte1.hi,byte1.lo, ... (MSB first)
+      PDECIMAL (0x24, sign-last/IBM; PDECIMAL(9,4)=-12345.6789 -> 12 34 56 78 9D):
+        sign  = LOW nibble of the last byte (0x0D = negative)
+        digits= byte0.hi,byte0.lo, ... up to the last byte's HIGH nibble (MSB first)
+
+    Magnitude uses `long long` so digit*10^p products don't overflow 32-bit."""
+    hi = lambda i: f"((bcd[{i}]>>4)&0xf)"
+    lo = lambda i: f"(bcd[{i}]&0xf)"
+    if not packed:                                   # DECIMAL: sign-first
+        # docs: "high-order nibble of the left-most byte ... 0 = positive,
+        # anything else is negative".
+        neg = "(bcd[0]>>4)!=0"
+        digs = [lo(0)]
+        for i in range(1, size):
+            digs += [hi(i), lo(i)]
+    else:                                            # PDECIMAL: sign-last
+        neg = f"(bcd[{size - 1}]&0xf)==0xd"
+        digs = []
+        for i in range(size):
+            digs.append(hi(i))
+            if i < size - 1:
+                digs.append(lo(i))
+    nd = len(digs)                                   # == 2*size - 1
+    terms = [f"(long long){d}*{10 ** (nd - 1 - k)}" for k, d in enumerate(digs)]
+    return "(" + " + ".join(terms) + ")", neg
 
 
 def _xml_escape(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _decimal_display_body(size: int, scale: int) -> str:
-    """The (unsigned) NatVis DisplayString body for a DECIMAL: integer part then
-    each fractional digit separately (avoids float formatting). Sign is prepended
-    by the caller via a Condition. e.g. scale 2: `{mag/100}.{(mag/10)%10}{mag%10}`."""
-    mag = _decimal_mag_expr(size)
+def _decimal_display_body(mag: str, scale: int) -> str:
+    """The (unsigned) NatVis DisplayString body: integer part then each fractional
+    digit separately (avoids float formatting). Sign is prepended by the caller via
+    a Condition. e.g. scale 2: `{mag/100}.{(mag/10)%10}{mag%10}`."""
     if scale <= 0:
         return f"{{{mag}}}"
     body = f"{{{mag}/{10 ** scale}}}."
@@ -273,9 +284,10 @@ def _natvis(strings: dict, strrefs: dict, decimals: dict) -> str:
         L.append('    <DisplayString>{_p->value,s8}</DisplayString>')
         L.append('    <StringView>_p->value,s8</StringView>')
         L.append('  </Type>')
-    for (size, scale), name in sorted(decimals.items()):
-        body = _xml_escape(_decimal_display_body(size, scale))
-        neg = _xml_escape("(bcd[0]>>4)==0xf")
+    for (size, scale, packed), name in sorted(decimals.items()):
+        mag, neg = _decimal_parts(size, bool(packed))
+        body = _xml_escape(_decimal_display_body(mag, scale))
+        neg = _xml_escape(neg)
         L.append(f'  <Type Name="{name}">')
         L.append(f'    <DisplayString Condition="{neg}">-{body}</DisplayString>')
         L.append(f'    <DisplayString>{body}</DisplayString>')
@@ -305,9 +317,12 @@ def _lower_synth(ir: dict) -> str:
             strrefs[n] = f"Clarion_STRINGREF_{n}"
             return {"struct": strrefs[n]}
         if "_dec" in t:
-            size, scale = max(int(t["_dec"][0]), 1), int(t["_dec"][1])
-            decimals[(size, scale)] = f"Clarion_DECIMAL_{size}_{scale}"
-            return {"struct": decimals[(size, scale)]}
+            d = t["_dec"]
+            size, scale = max(int(d[0]), 1), int(d[1])
+            packed = int(d[2]) if len(d) > 2 else 0
+            name = f"Clarion_{'PDECIMAL' if packed else 'DECIMAL'}_{size}_{scale}"
+            decimals[(size, scale, packed)] = name
+            return {"struct": name}
         if "ptr" in t:
             return {"ptr": lower(t["ptr"])}
         if "array" in t:
@@ -336,7 +351,7 @@ def _lower_synth(ir: dict) -> str:
         synth.append({"name": name, "kind": "struct", "size": 4,
                       "members": [{"name": "_p", "offset": 0,
                                    "type": {"ptr": {"struct": f"Clarion_STRING_{n}"}}}]})
-    for (size, scale), name in sorted(decimals.items()):
+    for (size, scale, packed), name in sorted(decimals.items()):
         synth.append({"name": name, "kind": "struct", "size": size,
                       "members": [{"name": "bcd", "offset": 0,
                                    "type": {"array": {"count": size, "elem": {"prim": "byte"}}}}]})

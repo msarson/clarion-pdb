@@ -220,8 +220,9 @@ def typeref(t: "CType | None"):
     if t.kind == "ref":
         return {"ptr": None}                           # target not recoverable from .obj
     if t.kind == "decimal":
-        # named Clarion_DECIMAL_<size>_<scale>; NatVis decodes the packed BCD.
-        return {"_dec": [t.size, t.places]}
+        # named Clarion_(P)DECIMAL_<size>_<scale>; NatVis decodes the packed BCD.
+        # token 0x24 = PDECIMAL (sign-last layout) vs 0x23 = DECIMAL (sign-first).
+        return {"_dec": [t.size, t.places, 1 if t.token == 0x24 else 0]}
     if t.kind == "string":                             # bare string w/o array desc
         return {"_str": t.size}
     if t.kind == "scalar":

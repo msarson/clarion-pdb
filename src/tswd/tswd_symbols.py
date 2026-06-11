@@ -232,16 +232,24 @@ def read_locals(exe_path: str, text_lo: int, text_hi: int) -> dict:
                     cur = f3
                     out.setdefault(cur, [])
                 elif (f3 & 0x80000000) and cur is not None:   # negative -> local
-                    code = blob[p + 18]           # after the storage byte @+17
-                    # for a reference (0x16): storage,typecode,target-ptr(4),target-type
-                    target = blob[p + 23] if (code == 0x16 and p + 23 < tbl34) else 0
-                    # &STRING: char count sits at target+23 in the string leaf
-                    # (18 pA pB 14 01 00 00 00 0f pC 01 00 00 00 <count>)
-                    size = u32(p + 46) if (target == 0x18 and p + 50 <= tbl34) else 0
-                    places = 0
-                    # DECIMAL/PDECIMAL scalar: byte size u32 @+19, scale @+23
-                    # (e.g. DECIMAL(7,2) -> ...04 23 04 00 00 00 02 05: size=4 scale=2)
-                    if code in (0x23, 0x24) and p + 24 <= tbl34:
+                    code = blob[p + 18]           # typecode (after storage byte @+17)
+                    target = size = places = 0
+                    if code == 0x16:                       # reference
+                        if p + 23 < tbl34:
+                            target = blob[p + 23]
+                        # &STRING char count lives in the string leaf; the ref
+                        # indirection puts it 5 bytes past the inline-string slot.
+                        if target == 0x18 and p + 50 <= tbl34:
+                            size = u32(p + 46)
+                    elif code == 0x18 and p + 45 <= tbl34:  # inline STRING/CSTRING/PSTRING
+                        # leaf: 18 pA pB | 14 01 00 00 00 (char) | 0f pC 01 00 00 00
+                        #       <count u32 @+41>
+                        size = u32(p + 41)
+                    elif code in (0x11, 0x12, 0x13, 0x25) and p + 23 <= tbl34:
+                        size = u32(p + 19)                 # scalar byte width (SHORT=2,LONG=4,SREAL=4,...)
+                    elif code in (0x23, 0x24) and p + 24 <= tbl34:
+                        # DECIMAL/PDECIMAL: byte size u32 @+19, scale @+23
+                        # (e.g. DECIMAL(7,2) -> ...23 04 00 00 00 02 05: size=4 scale=2)
                         size = u32(p + 19)
                         places = blob[p + 23]
                     out[cur].append(Local(nm, i32(p + 9), code, target, size, places))
