@@ -263,11 +263,20 @@ The spike emitter **cannot make lines or procedures resolve** in a debugger/symb
 - **Verified:** `llvm-pdbutil dump -types` reads back `BARWRAP` (sizeof 184) with `LABELKEY@0`, `SERIESKEYS@60` (nested `LF_ARRAY[2]` of `LF_ARRAY[60]` char), `ROWS@180`; row queue `CLIENT@0/INVVALUE@60/PROFIT@68`. Whole PDB sound (`Has Types: true, no conflicting types`). Tests: `tests/test_pipeline.py` **8/8** (added `test_d3_decoder_types`, `test_e2e_types_in_pdb`).
 - **Scope (v2a, "prove pipeline first"):** emits the app's named GROUPs/QUEUEs + row queues from one `.obj`; refs render as `void*`; no `S_GDATA32` typed globals yet.
 
+### ✅ Line coverage — switched to the TSWD `+0x1C` address→line table (full coverage + exact module tags).
+
+Cross-referencing a sibling project (`F:/Playground/CA-Debugger`, a Clarion source-debugger decoding the same TSWD format) revealed we'd been reading **Table A** (`+0x14`) and **mislabeling `+0x1C` as a "type sub-stream."** `+0x1C` is the authoritative line index: 8-byte `{u32 rva, u16 line, u16 moduleIdx}`.
+
+- `src/tswd/tswd_lines.py` rewritten to read `+0x1C`: **3,411 → 21,471 line records, 8 → 29 modules, 100% in `.text`.** `read_tswd` now returns `(module_names, entries)` with `entries[i].module_idx`.
+- `src/cdm/ir.py` attributes each line by **exact `module_idx`** (`names[module_idx]`), replacing the approximate `RVA→MAP-segment→.clw` heuristic — and template-proof (generated `.clw`s are line-identical; bind by index, not source content). Per-file line numbers verified exact vs ground truth (`TestDashboard.clw` 96, `TestDashboard001.clw` 770).
+- `_find_blob` now locates the TOC **structurally** (ascending non-zero stream offsets), build-agnostic — there are two `TSWD` tags (the PE debug-dir descriptor + the real TOC).
+- **Verified resolution** through the C++ emitter: `llvm-symbolizer 0x401480 → ABERROR.CLW:1221` (cross-checked: that VA is in `STRINGTHEORY_TEXT`/`ABERROR_TEXT` MAP segments — `+0x1C` agrees with the MAP). Tests **9/9** (added `test_e2e_line_resolution`; updated counts). Analysis doc §3 corrected.
+
 **Remaining (polish, not blockers):**
-1. ~~**v2 types**~~ ✅ done (above). Next within types: cross-type `&`→struct linking; typed globals (`S_GDATA32`); DECIMAL/CSTRING NatVis (v5); class/VMT (v4); decode all modules' `.obj`, not just one.
-2. **Extend line coverage** — only 8 modules have lines so far (LT1); locate the other modules' line data.
+1. ~~**v2 types**~~ ✅ done. Next within types: cross-type `&`→struct linking; **typed globals (`S_GDATA32`)** — the TSWD `+0x2C` typed-symbol tree (tag-04 statics: `name→RVA→type`) is the data source, and its type codes match our `0xD3` vocabulary (CA-Debugger §+0x2C); DECIMAL/CSTRING NatVis (v5); class/VMT (v4); decode all `.obj`s, not just one.
+2. ~~**Extend line coverage**~~ ✅ done (above) — `+0x1C` gives full per-module coverage with exact attribution.
 3. **GUID handling** — make the emitter's RSDS GUID a flag / derive per-build (currently fixed, matches `rsds_patch` default).
-4. **Package** as a single self-contained exe (friction tenet); wire `ir.py` → emitter → `rsds_patch` into one `clarion-pdb <exe>` command + add an e2e test that asserts line *resolution* (not just data).
+4. **Package** as a single self-contained exe (friction tenet); wire `ir.py` → emitter → `rsds_patch` into one `clarion-pdb <exe>` command. *(line-resolution e2e test now exists.)*
 
 ---
 *Living document — updated as research lands and stages complete.*

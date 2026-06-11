@@ -176,8 +176,8 @@ def test_e2e_lines_in_pdb():
     pdb = os.path.join(out, "TestDashboard.lines.pdb")
     text, stats = build_lines(EXE, MAP)
     open(yaml, "w", encoding="utf-8").write(text)
-    eq(stats["unmapped"], 0, "all LT1 entries mapped to a code segment")
-    assert stats["mapped"] > 3000, f"expected >3000 line entries, got {stats['mapped']}"
+    eq(stats["unmapped"], 0, "all +0x1C entries land in .text (section 1)")
+    assert stats["mapped"] > 20000, f"expected >20000 line entries, got {stats['mapped']}"
 
     r = subprocess.run([tool("llvm-pdbutil"), "yaml2pdb", "-pdb", pdb, yaml],
                        capture_output=True, text=True)
@@ -206,7 +206,10 @@ def test_codeview_ir():
     nproc = sum(len(m["procs"]) for m in ir["modules"])
     nline = sum(len(m["lines"]) for m in ir["modules"])
     eq(nproc, 1472, "procs")
-    eq(nline, 3411, "lines")
+    eq(nline, 21471, "lines (TSWD +0x1C table — full coverage)")
+    # source-line coverage now spans every code module (29), not just LT1's 8
+    nfiles = sum(1 for m in ir["modules"] if m["lines"])
+    eq(nfiles, 29, "modules with line coverage")
     # spot-check a known proc + a known line module
     st = next((m for m in ir["modules"] if m["file"] == "StringTheory.clw"), None)
     assert st and len(st["lines"]) > 1000, "StringTheory lines present in IR"
@@ -274,6 +277,39 @@ def test_e2e_types_in_pdb():
     # member offsets land correctly through the round-trip
     assert "name = `SERIESKEYS`" in d and "offset = 60" in d, "SERIESKEYS member"
     assert "name = `ROWS`" in d and "offset = 180" in d, "ROWS member at 180"
+    shutil.rmtree(out, ignore_errors=True)
+
+
+@test
+def test_e2e_line_resolution():
+    """v1b/v3 end-to-end: emit via the C++ PDBFileBuilder backend, RSDS-bind, and
+    confirm llvm-symbolizer resolves an address to the correct source file:line
+    (the TSWD +0x1C table -> exact module attribution)."""
+    if not LLVM:
+        raise Skip("LLVM tools not found")
+    if not os.path.isfile(EMIT):
+        raise Skip("clarion-pdb-emit.exe not built")
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    import json
+    out = tempfile.mkdtemp(prefix="clarionpdb_lr_")
+    irf = os.path.join(out, "td.ir.json")
+    pdb = os.path.join(out, "td.lr.pdb")
+    exe2 = os.path.join(out, "td.lr.exe")
+    json.dump(build_ir(EXE, MAP), open(irf, "w"))
+    r = subprocess.run([EMIT, irf, "-o", pdb], capture_output=True, text=True)
+    assert os.path.isfile(pdb), f"pdb not emitted: {r.stderr[-300:]}"
+    rsds_patch(EXE, exe2, os.path.basename(pdb),
+               "{A11C0000-C1A1-40DB-9C1A-000000000001}", 1)
+    # pdb sits next to exe2 (same temp dir) — the RSDS PDBFileName is relative
+
+    def sym(addr):
+        r = subprocess.run([tool("llvm-symbolizer"), f"--obj={exe2}", hex(addr)],
+                           capture_output=True, text=True)
+        return r.stdout
+    # 0x401480 is ABERROR.CLW line 1221 per the +0x1C table (verified vs MAP segment)
+    assert "ABERROR.CLW:1221" in sym(0x401480), \
+        f"line did not resolve: {sym(0x401480)!r}"
     shutil.rmtree(out, ignore_errors=True)
 
 

@@ -76,7 +76,7 @@ def _seg_to_source(name: str, source_files: list) -> str:
 def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
     pe = read_pe(exe)
     pubs, segs = read_map(mapf)
-    source_files, entries = read_tswd(exe)
+    source_files, entries = read_tswd(exe)   # source_files = module names by index
     code_segs = sorted([s for s in segs if "Code" in s.cls], key=lambda s: s.va)
 
     def seg_for_va(va):
@@ -126,15 +126,14 @@ def build_ir(exe: str, mapf: str, obj: str | None = None) -> dict:
             m["procs"].append({"seg": 1, "off": pe.va_to_seg_off(va)[1],
                                "size": max(1, nxt - va), "name": name})
 
-    # source lines (TSWD LT1)
+    # source lines (TSWD +0x1C address->line table; module attribution is exact
+    # via the record's module_idx, no MAP-segment guessing)
     seen = {}
     for e in entries:
-        va = pe.image_base + e.rva
-        s = seg_for_va(va)
         so = pe.rva_to_seg_off(e.rva)
-        if not s or so is None or so[0] != 1:
+        if so is None or so[0] != 1:          # IR line model is section-1-relative
             continue
-        f = _seg_to_source(s.name, source_files)
+        f = source_files[e.module_idx]
         seen.setdefault(f, {})[so[1]] = e.line
     for f, offmap in seen.items():
         mods.setdefault(f, {"procs": [], "lines": []})

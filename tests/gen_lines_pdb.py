@@ -1,10 +1,10 @@
 """
 v1b generator: publics + source lines for a linked Clarion PE.
 
-Lines come from the (pre-relocated) TSWD line tables; each entry's RVA is mapped
-to a source file via the linker MAP segment ranges (RVA -> module _TEXT segment
--> .clw). Emits a PDB-YAML with one module per source file carrying a !Lines
-subsection, plus the v1a publics. Run llvm-pdbutil yaml2pdb on the result.
+Lines come from the TSWD +0x1C address->line table; each entry carries its owning
+module index, so the source file is exact (names[module_idx]) — no linker-MAP
+segment guessing. Emits a PDB-YAML with one module per source file carrying a
+!Lines subsection, plus the v1a publics. Run llvm-pdbutil yaml2pdb on the result.
 """
 from __future__ import annotations
 import os
@@ -20,44 +20,20 @@ def yq(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-def seg_to_source(name: str, source_files: list) -> str:
-    """Map a MAP code-segment name (e.g. TESTDASHBOARD001_TEXT) to a .clw."""
-    stem = name[:-5] if name.upper().endswith("_TEXT") else name
-    stem = stem.upper()
-    for sf in source_files:
-        if os.path.splitext(sf)[0].upper() == stem:
-            return sf
-    return name  # fall back to the segment name as a pseudo-file
-
-
 def build(exe: str, mapf: str) -> tuple[str, dict]:
     pe = read_pe(exe)
     pubs, segs = read_map(mapf)
-    source_files, entries = read_tswd(exe)
-
-    # code-segment ranges -> source file
-    code_ranges = []  # (va_start, va_end, file)
-    for s in segs:
-        if "Code" in s.cls:
-            code_ranges.append((s.va, s.va + s.length, seg_to_source(s.name, source_files)))
-    code_ranges.sort()
-
-    def file_for_va(va: int):
-        for a, b, f in code_ranges:
-            if a <= va < b:
-                return f
-        return None
+    names, entries = read_tswd(exe)              # names[module_idx] -> .clw
 
     # group line entries by file -> sorted (offset_in_text, line); .text == seg 1
     per_file = {}
     stats = {"entries": len(entries), "mapped": 0, "unmapped": 0}
     for e in entries:
-        va = pe.image_base + e.rva
-        f = file_for_va(va)
         so = pe.rva_to_seg_off(e.rva)
-        if f is None or so is None or so[0] != 1:
+        if so is None or so[0] != 1:
             stats["unmapped"] += 1
             continue
+        f = names[e.module_idx]
         per_file.setdefault(f, {})[so[1]] = e.line  # dedupe by offset
         stats["mapped"] += 1
     stats["files"] = len(per_file)

@@ -1,15 +1,30 @@
 """
-Decode the (already-relocated) line tables from the appended TSWD debug blob
-in a linked Clarion PE.
+Decode the source-line table from the appended TSWD debug blob in a linked
+Clarion PE.
 
-The blob holds two `[line:u16][RVA:u32]` tables (stream dir entries 4 and 5),
-plus a source-file name table (dir entry 2). Unlike the OMF `LINNUM` records,
-these addresses are final image RVAs, so no per-segment relocation is needed
-(the linker already placed everything). Source-file association is recovered
-separately by mapping each entry's RVA to the owning module via the linker MAP
-segment table (see map_reader / the lines generator).
+We read the **`+0x1C` address->line table** — the clean, complete, module-tagged
+line index (8-byte `{u32 rva, u16 line, u16 moduleIdx}`, RVA-ascending, 100% in
+`.text`). Each record carries the owning module index directly, so source-file
+attribution is exact (`names[moduleIdx]`) — no linker-MAP guessing, and immune to
+the template-similarity trap (different generated .clw files are line-for-line
+identical, so binding by source content mis-attributes).
 
-Reference: analysis docs §3.2 / §6.
+This supersedes the earlier read of the `+0x14` line-major "Table A" (which only
+covered the 8 modules whose runs we could segment, ~3411 entries). The `+0x1C`
+table gives every module (~21k entries here). The `+0x18` "Table B" decodes to
+out-of-.text RVAs and is unused. Line numbers are per-file (verified exact:
+TestDashboard.clw max line 96 == file length; TestDashboard001.clw 770 == length).
+
+TOC (blob-relative u32 at blob+0x04+4k; see analysis doc §3 and the cross-decode
+in F:/Playground/CA-Debugger/docs/TSWD-format.md):
+  hdr[1] +0x08  module-name offset array (u32 offsets into the name pool)
+  hdr[2] +0x0C  module-name string pool (null-terminated .clw/.c names)
+  hdr[4] +0x14  Table A (line-major 6-byte; cross-check/fallback only)
+  hdr[6] +0x1C  ADDRESS->LINE table (the one used here)
+  hdr[7] +0x20  symbol-name string pool (bounds the +0x1C table)
+  hdr[8] +0x24  module count
+
+Reference: analysis docs §3 / §6.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -18,56 +33,75 @@ import struct
 
 @dataclass
 class LineEntry:
-    line: int
     rva: int
+    line: int
+    module_idx: int            # index into the module-name array (read_tswd names[])
 
 
 def _find_blob(data: bytes) -> int:
-    """Locate the appended TSWD blob: a 'TSWD' whose stream dir[2] == 0xC8."""
+    """Locate the appended TSWD blob (the TOC). There are two 'TSWD' tags: the
+    28-byte PE debug-directory descriptor (its TOC offset fields are zero, and it
+    points at the real blob) and the real TOC. Identify the TOC structurally:
+    the stream offsets +0x08 < +0x0C < +0x14 < +0x1C < +0x20 must be strictly
+    ascending and non-zero, with a sane module count at +0x24. Build-agnostic
+    (header-size and individual offsets vary per build)."""
     start = 0
     while True:
         i = data.find(b"TSWD", start)
         if i < 0:
             raise ValueError("TSWD blob not found")
-        # dir dwords begin at +4; dir[2] (source-file table) is 0xC8 in known builds
-        if struct.unpack_from("<I", data, i + 4 + 2 * 4)[0] == 0xC8:
-            return i
+        if i + 4 + 14 * 4 <= len(data):
+            h = struct.unpack_from("<14I", data, i + 4)
+            name_arr, name_pool, tableA, addrline, sympool, modcount = \
+                h[1], h[2], h[4], h[6], h[7], h[8]
+            if (0 < name_arr < name_pool < tableA < addrline < sympool
+                    and 0 < modcount < 0x10000):
+                return i
         start = i + 1
 
 
+def _module_names(blob: bytes, name_arr: int, name_pool: int, count: int) -> list[str]:
+    names = []
+    for i in range(count):
+        off = struct.unpack_from("<I", blob, name_arr + 4 * i)[0]
+        end = blob.index(0, name_pool + off)
+        names.append(blob[name_pool + off:end].decode("latin1"))
+    return names
+
+
 def read_tswd(exe_path: str):
+    """Return (module_names, line_entries).
+
+    module_names[module_idx] -> source .clw/.c name (canonical module ordering).
+    line_entries: list[LineEntry(rva, line, module_idx)] from the +0x1C table.
+    """
     data = open(exe_path, "rb").read()
-    blob_off = _find_blob(data)
-    blob = data[blob_off:]
+    blob = data[_find_blob(data):]
     hdr = struct.unpack_from("<" + "I" * 14, blob, 4)
-    src_off, _d3, lt1, lt2, types_sub = hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]
+    name_arr, name_pool = hdr[1], hdr[2]
+    addrline, sympool, modcount = hdr[6], hdr[7], hdr[8]
 
-    # source-file names: null-terminated strings from dir[2] up to dir[3]
-    src_region = blob[src_off:_d3]
-    source_files = [s.decode("latin1") for s in src_region.split(b"\0") if s]
+    names = _module_names(blob, name_arr, name_pool, modcount)
 
-    # line table: [line:u16][rva:u32] in dir[4]..dir[5]. (dir[5]..dir[6] is a
-    # different structure — NOT a line table; decoding it yields garbage RVAs.)
     entries = []
-    p = lt1
-    while p + 6 <= lt2:
-        line = blob[p] | (blob[p + 1] << 8)
-        rva = struct.unpack_from("<I", blob, p + 2)[0]
+    p = addrline
+    while p + 8 <= sympool:
+        rva, line, mod = struct.unpack_from("<IHH", blob, p)
         if line:
-            entries.append(LineEntry(line, rva))
-        p += 6
-    return source_files, entries
+            entries.append(LineEntry(rva, line, mod))
+        p += 8
+    return names, entries
 
 
 if __name__ == "__main__":
     import sys
     exe = sys.argv[1] if len(sys.argv) > 1 else \
         r"F:/Playground/ComProjects/EasyEdge-Dashboard/TestDashboard/TestDashboard.exe"
-    files, ents = read_tswd(exe)
-    print(f"source files: {len(files)}")
-    for f in files[:8]:
-        print("   ", f)
-    print(f"line entries: {len(ents)}")
+    names, ents = read_tswd(exe)
+    print(f"modules: {len(names)}   line entries: {len(ents)}")
     rmin = min(e.rva for e in ents); rmax = max(e.rva for e in ents)
     print(f"rva range: 0x{rmin:X}..0x{rmax:X}")
-    print("sample:", [(e.line, hex(e.rva)) for e in ents[:6]])
+    used = sorted({e.module_idx for e in ents})
+    print(f"modules with code: {len(used)}")
+    for e in ents[:4]:
+        print(f"   0x{e.rva:X}  {names[e.module_idx]} line {e.line}")

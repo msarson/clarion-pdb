@@ -86,18 +86,20 @@ The `PtrRawData` resolves to file offset **`0xAF400`**, which is **immediately a
 
 ## 3. The `TSWD` Blob Layout
 
-Blob base = file offset **`0xAF400`**, length **`0xD30C8`** (~864 KB). It begins with `TSWD` + a directory of 32-bit stream offsets (relative to the blob base):
+Blob base = file offset **`0xAF400`**, length **`0xD30C8`** (~864 KB). It begins with `TSWD` + a TOC of 32-bit stream offsets at `blob+0x04+4k`. (TOC field offsets are quoted below blob-relative; the cross-decode in `F:/Playground/CA-Debugger/docs/TSWD-format.md` independently confirms this layout. **There are two `TSWD` tags** — the 28-byte PE debug-directory descriptor, whose TOC fields are zero and which points at the real blob, then the real TOC; locate the TOC structurally, not by a magic constant.)
 
-| Dir idx | Offset | Stream contents (decoded) |
+| TOC off | Value (this build) | Stream contents (decoded) |
 |---|---|---|
-| 2 | `0x000C8` | **Source file-name table** (CLW/C modules) |
-| 3 | `0x002CC` | small table (per-module index) |
-| 4 | `0x003EC` | **Line-number table #1** (`line → code-RVA`) |
-| 5 | `0x053DE` | **Line-number table #2** |
-| 6 | `0x1D5AC` | **Type/symbol sub-stream** (~172 KB) |
-| 7 | `0x4749C` | **Name pool** (packed C-strings, ~84 KB) |
-| 9/10 | `0x5BC44` / `0x5BCD4` | **Descriptor / member-record stream** (~470 KB) |
-| 12 | `0xCF4E0` | tail stream (~15 KB) |
+| +0x08 | `0x38` | **module-name offset array** (u32 offset-into-pool per module) |
+| +0x0C | `0xC8` | **module-name string pool** (CLW/C names — same set as source files) |
+| +0x10 | `0x2CC` | per-module byte-slice table into Table A (boundaries fall mid-run — see CA-Debugger "+0x10 trap"; not used) |
+| +0x14 | `0x3EC` | **Table A** — line-major `[u16 line][u32 rva]` (6-byte); per-compiland runs, cross-check/fallback only |
+| +0x18 | `0x53DF` | **Table B** — flat 6-byte parse is unreliable (out-of-`.text` RVAs); unused |
+| **+0x1C** | `0x1D5B4` | **ADDRESS→LINE table — `[u32 rva][u16 line][u16 moduleIdx]` (8-byte).** The authoritative line index: RVA-ascending, 100% in `.text`, **module-tagged**. *(Earlier draft mislabeled this a "type/symbol sub-stream" — it is not.)* |
+| +0x20 | `0x474AC` | **symbol-name string pool** (bounds the +0x1C table) |
+| +0x24 | `36` | module count |
+| +0x28 | … | module backref array (one u32 per module) |
+| +0x2C | … | **typed symbol tree** — globals/file-fields/locals with offsets, type codes, sizes, parent/child (the actual type/symbol data; see CA-Debugger §+0x2C). Aligns with the OMF `0xD3` token vocabulary (§5.6 / §6.5). |
 
 ### 3.1 Source file-name table (`+0xC8`)
 
@@ -112,16 +114,13 @@ Web2DashChart.clw  …  cjson.clw  claedge.clw  claedgeutils.clw  dynstrclass.CL
 jFiles.CLW  ojmd5.c  printf.CLW  tbstr.clw  winapi.clw
 ```
 
-### 3.2 Line-number tables (`+0x3EC`, `+0x53DE`)
+### 3.2 Line tables — use the `+0x1C` address→line table
 
-Records of `[LE16 line number][LE32 code address]`, e.g.:
+Three line structures exist; **`+0x1C` is the one to use** (clean, complete, module-tagged):
 
-```
-39 00 | cc 8a 01 00   → line 0x39 (57)  @ RVA 0x18ACC
-3a 00 | f4 89 01 00   → line 0x3a (58)  @ RVA 0x189F4
-```
-
-This is a full **source-line → instruction-address** map.
+- **`+0x1C` ADDRESS→LINE table** — 8-byte `{u32 rva, u16 line, u16 moduleIdx}`. For this build: **21,471 records, strictly RVA-ascending, 100% within `.text`, spanning all 29 code modules.** `moduleIdx` indexes the `+0x08` module-name array (`names[moduleIdx]` → `.clw`), so file attribution is exact and **template-proof** (generated browse/form `.clw`s are line-for-line identical, so binding by source content mis-attributes — bind by `moduleIdx`). Line numbers are **per-file** (verified exact: `TestDashboard.clw` max line 96 = file length; `TestDashboard001.clw` 770 = length). Decoded in `src/tswd/tswd_lines.py`; lands in the PDB and resolves (`0x401480 → ABERROR.CLW:1221`).
+- **`+0x14` Table A** — line-major `[u16 line][u32 rva]` (6-byte), e.g. `39 00 | cc 8a 01 00 → line 57 @ RVA 0x18ACC`. Per-compiland runs delimited by line resets; an earlier read of this gave only ~3,411 entries / 8 modules (the runs we could segment). Now a cross-check/fallback — `+0x1C` supersedes it.
+- **`+0x18` Table B** — parses flat as 6-byte but to out-of-`.text` RVAs; **unused**.
 
 ### 3.3 Name pool (`+0x4749C`)
 
