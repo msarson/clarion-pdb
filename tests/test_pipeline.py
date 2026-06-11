@@ -206,7 +206,7 @@ def test_codeview_ir():
     eq(len(ir["publics"]), 1645, "publics")
     nproc = sum(len(m["procs"]) for m in ir["modules"])
     nline = sum(len(m["lines"]) for m in ir["modules"])
-    eq(nproc, 1749, "procs (all TSWD +0x2C method defs, incl. locals)")
+    eq(nproc, 1786, "procs (TSWD +0x2C defs UNION MAP code publics)")
     eq(nline, 21471, "lines (TSWD +0x1C table — full coverage)")
     # local methods (not MAP publics) now get real procs -> breakpoints can bind
     allprocs = {p["name"] for m in ir["modules"] for p in m["procs"]}

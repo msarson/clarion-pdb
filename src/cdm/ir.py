@@ -235,34 +235,32 @@ def build_ir(exe: str, mapf: str, obj: str | None = None,
         mods[f]["lines"] = [{"seg": 1, "off": o, "line": ln}
                             for o, ln in sorted(offmap.items())]
 
-    # procedures: EVERY proc/method/routine from the TSWD +0x2C def table — incl.
-    # local methods the MAP lacks — so a source-line breakpoint has an enclosing
-    # S_GPROC32 to bind to (the VS engine requires it). Attribute each by its
-    # entry RVA to the module whose line range contains it (the +0x28 backref
-    # index does NOT match the +0x1C moduleIdx). Sized by gap to the next def.
-    franges = []   # (lo_off, hi_off, file) per module, section-1-relative offsets
-    for f, m in mods.items():
-        if m["lines"]:
-            offs = [ln["off"] for ln in m["lines"]]
-            franges.append((min(offs), max(offs), f))
-    franges.sort()
-    fstarts = [r[0] for r in franges]
-
-    def _owner(off):
-        j = bisect.bisect_right(fstarts, off) - 1
-        if j >= 0 and off <= franges[j][1] + 0x4000:   # tolerate cold tail past last line
-            return franges[j][2]
-        return None
-
-    procdefs = read_procs(exe, text_lo, text_hi)        # [(name, rva)] by rva
-    for i, (name, rva) in enumerate(procdefs):
-        off = rva - text_lo                              # section-1-relative
-        f = _owner(off)
-        if f is None:
+    # procedures: the UNION of every TSWD +0x2C def (incl. local methods the MAP
+    # lacks) AND every MAP code public (incl. the program entry `_main` and other
+    # symbols with no +0x2C def). A source-line breakpoint needs an enclosing
+    # S_GPROC32; covering both sources means program-startup code and the first
+    # line of any procedure are breakable. Attribute each by the MAP code segment
+    # containing its entry (covers prologues/cold code before the first line
+    # record) and size by gap to the next entry, capped at the segment end.
+    ib = pe.image_base
+    ent = {}                                              # rva -> name (def preferred)
+    for name, rva in read_procs(exe, text_lo, text_hi):
+        ent[rva] = name
+    for p in pubs:
+        so = pe.va_to_seg_off(p.va)
+        if so is not None and pe.sections[so[0] - 1].is_code:
+            ent.setdefault(p.va - ib, p.name)
+    items = sorted(ent.items())                           # (rva, name) by rva
+    for i, (rva, name) in enumerate(items):
+        s = seg_for_va(ib + rva)
+        if s is None:
             continue
-        nxt = (procdefs[i + 1][1] - text_lo) if i + 1 < len(procdefs) else (text_hi - text_lo)
-        mods[f]["procs"].append({"seg": 1, "off": off,
-                                 "size": max(1, nxt - off), "name": name})
+        f = _seg_to_source(s.name, source_files)
+        seg_end = (s.va + s.length) - ib
+        nxt = items[i + 1][0] if i + 1 < len(items) else seg_end
+        size = max(1, min(nxt, seg_end) - rva)
+        mods.setdefault(f, {"procs": [], "lines": []})["procs"].append(
+            {"seg": 1, "off": rva - text_lo, "size": size, "name": name})
     for m in mods.values():
         m["procs"].sort(key=lambda p: p["off"])
 
