@@ -111,7 +111,8 @@ struct IrSection {
 };
 struct IrPublic { uint16_t Seg; uint32_t Off; std::string Name; bool Code; };
 struct IrTypeRef;                                  // fwd (defined below)
-struct IrLocal { int32_t FrameOff; std::string Name; std::shared_ptr<struct IrTypeRef> Type; };
+struct IrLocal { int32_t FrameOff; std::string Name; std::shared_ptr<struct IrTypeRef> Type;
+                 codeview::TypeIndex Ti; };
 struct IrProc { uint16_t Seg; uint32_t Off, Size; std::string Name; std::vector<IrLocal> Locals; };
 struct IrLine { uint16_t Seg; uint32_t Off; uint32_t Line; };
 struct IrModule { std::string File; std::string Md5; std::vector<IrProc> Procs; std::vector<IrLine> Lines; };
@@ -375,6 +376,13 @@ int main(int Argc, char **Argv) {
   for (const IrGlobal &G : I.Globals)
     GlobalTypes.push_back(resolve(G.Type));
 
+  // ...and local-variable types (some become LF_POINTER/LF_ARRAY records that
+  // must exist in the TPI before it is flushed below).
+  for (IrModule &M : I.Modules)
+    for (IrProc &P : M.Procs)
+      for (IrLocal &L : P.Locals)
+        L.Ti = L.Type ? resolve(*L.Type) : TypeIndex::None();
+
   // Push the serialized type records into the TPI stream with correct hashes
   // (R1: never hand-roll TPI hashes — derive them from the record bytes).
   {
@@ -442,7 +450,7 @@ int main(int Argc, char **Argv) {
       for (const IrLocal &L : P.Locals) {
         BPRelativeSym BP(SymbolRecordKind::BPRelativeSym);
         BP.Offset = L.FrameOff;
-        BP.Type = L.Type ? resolve(*L.Type) : TypeIndex::None();
+        BP.Type = L.Ti;                 // pre-resolved before the TPI flush
         BP.Name = L.Name;
         CVSymbol S = SymbolSerializer::writeOneSymbol(BP, Alloc,
                                                       CodeViewContainer::Pdb);

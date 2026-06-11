@@ -41,11 +41,11 @@ from tswd.tswd_symbols import read_globals, read_procs, read_locals  # noqa: E40
 import bisect                                           # noqa: E402
 
 
-def _local_typeref(code: int):
-    """Clarion local/param type code -> CodeView IR type-ref. Locals don't carry
-    a clean size, so scalars use their natural width and refs/strings/groups
-    (descriptors/handles) render as a pointer. Enough to populate the Locals pane;
-    refine widths later."""
+def _local_typeref(code: int, target: int = 0):
+    """Clarion local/param type code (+ referent type for refs) -> CodeView IR
+    type-ref. Locals don't carry a clean size, so scalars use their natural width.
+    A reference (0x16) to a STRING (target 0x18) is typed `char*` so the debugger
+    shows the text; other refs stay void*."""
     if code == 0x11:
         return {"prim": "i4"}        # signed (LONG default)
     if code == 0x12:
@@ -54,7 +54,9 @@ def _local_typeref(code: int):
         return {"prim": "r8"}        # real
     if code == 0x14:
         return {"prim": "char"}
-    return {"ptr": None}             # 0x16 ref, 0x18 string-desc, 0x08 group -> pointer
+    if code == 0x18 or (code == 0x16 and target == 0x18):
+        return {"ptr": {"prim": "char"}}   # STRING (or &STRING) -> char* (shows text)
+    return {"ptr": None}             # other refs / groups -> void*
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Clarion method mangling: METHOD @F <classname-len> <CLASSNAME> <param-codes>
@@ -290,7 +292,7 @@ def build_ir(exe: str, mapf: str, obj: str | None = None,
             ls = locmap.get(proc["off"] + text_lo)
             if ls:
                 proc["locals"] = [{"name": L.name, "fo": L.frame_off,
-                                   "type": _local_typeref(L.code)} for L in ls]
+                                   "type": _local_typeref(L.code, L.target)} for L in ls]
 
     # emit the real on-disk source path (from the build FileList) where known,
     # so the debugger can open the source; bare module name otherwise. Also emit
