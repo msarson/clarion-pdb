@@ -104,17 +104,18 @@ def main(argv=None):
     ir_path = (os.path.splitext(pdb)[0] + ".ir.json") if args.keep_ir \
         else os.path.join(tempfile.gettempdir(), f"clarion_pdb_{os.getpid()}.ir.json")
     json.dump(ir, open(ir_path, "w"))
-    nv_path = (os.path.splitext(pdb)[0] + ".natvis") if args.keep_ir \
-        else os.path.join(tempfile.gettempdir(), f"clarion_pdb_{os.getpid()}.natvis")
+    # The .natvis is BOTH embedded in the PDB and written as a sidecar next to it:
+    # VS uses the embedded copy; VS Code's cppvsdbg is more reliable with an
+    # explicit launch.json "visualizerFile" pointing at the sidecar.
+    nv_path = os.path.splitext(pdb)[0] + ".natvis"
     open(nv_path, "w", encoding="utf-8").write(natvis)
 
     # 2) IR -> PDB (LLVM PDBFileBuilder), GUID/age threaded through; embed NatVis
     r = subprocess.run([emitter, ir_path, "-o", pdb, "-guid", guid, "-age", str(args.age),
                         "-natvis", nv_path], capture_output=True, text=True)
     if not args.keep_ir:
-        for f in (ir_path, nv_path):
-            try: os.remove(f)
-            except OSError: pass
+        try: os.remove(ir_path)
+        except OSError: pass
     if r.returncode != 0 or not os.path.isfile(pdb):
         sys.exit(f"emitter failed:\n{r.stdout}{r.stderr}")
 
@@ -130,6 +131,7 @@ def main(argv=None):
     print(f"  MAP      {mapf}")
     print(f"  sources  {filelist if filelist else '(none — bare filenames; pass --filelist for source paths)'}")
     print(f"  PDB      {pdb}")
+    print(f"  natvis   {nv_path}  (embedded in the PDB; for VS Code set launch.json visualizerFile to this)")
     print(f"  GUID     {guid}  age {args.age}")
     print(f"  symbols  {len(ir['publics'])} publics, {nproc} procs, {nline} lines, "
           f"{len(ir['types'])} types, {len(ir['globals'])} globals")

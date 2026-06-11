@@ -41,7 +41,7 @@ from tswd.tswd_symbols import read_globals, read_procs, read_locals  # noqa: E40
 import bisect                                           # noqa: E402
 
 
-def _local_typeref(code: int, target: int = 0, size: int = 0):
+def _local_typeref(code: int, target: int = 0, size: int = 0, places: int = 0):
     """Clarion local/param type code (+ referent type/size for refs) -> CodeView
     IR type-ref. Scalars use their natural width. A reference (0x16) to a STRING
     (target 0x18) is typed `char(*)[N]` — a pointer to the fixed N-char buffer —
@@ -57,8 +57,10 @@ def _local_typeref(code: int, target: int = 0, size: int = 0):
         return {"prim": "char"}
     if code == 0x18 and size:        # inline STRING -> named Clarion_STRING_<n>
         return {"_str": size}
-    if code == 0x16 and target == 0x18 and size:   # &STRING -> pointer to the named string
-        return {"ptr": {"_str": size}}
+    if code in (0x23, 0x24) and size:   # DECIMAL/PDECIMAL -> named Clarion_DECIMAL_<s>_<p>
+        return {"_dec": [size, places]}
+    if code == 0x16 and target == 0x18 and size:   # &STRING -> struct-wrapped ref (no raw addr)
+        return {"_strref": size}
     return {"ptr": None}             # other refs / groups -> void*
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -213,46 +215,70 @@ def _seg_to_source(name: str, source_files: list) -> str:
 # lowers each marker to a reference to a named LF_STRUCTURE wrapper, accumulates
 # the wrapper definitions, and generates a matching NatVis (embedded in the PDB).
 
-def _decimal_display_expr(size: int, scale: int) -> str:
-    """NatVis expression decoding a `bcd[size]` packed-decimal member to a number.
+def _decimal_mag_expr(size: int) -> str:
+    """Unsigned magnitude (all digits as an integer) of a Clarion packed-decimal
+    `bcd[size]`, as a `long long` NatVis expression.
 
-    Standard packed BCD: two digits per byte, most-significant first; the final
-    low nibble is the sign (0x0D = negative). digits = 2*size-1. Each nibble is
-    cast to __int64 so the digit*10^p products don't overflow 32-bit. Scale>0
-    divides by 10^scale (float) to place the decimal point. (Byte/sign layout to
-    be confirmed against a real Clarion value — see task #10.)"""
+    Clarion layout (confirmed against DECIMAL(7,2) = -123.45 -> bytes F0 01 23 45):
+    the HIGH nibble of byte 0 is the sign (0x0F = negative); the remaining
+    2*size-1 nibbles are the digits, most-significant first (byte0 low, then each
+    later byte high,low). `long long` keeps the digit*10^p products from
+    overflowing 32-bit. The decimal point + sign are applied by the caller using
+    pure integer arithmetic (no float -> no `-123.45000000000000` artefacts)."""
     nd = 2 * size - 1
-    terms, k = [], 0
-    for i in range(size):
-        terms.append(f"(__int64)((bcd[{i}]>>4)&0xf)*{10 ** (nd - 1 - k)}")
+    terms = [f"(long long)(bcd[0]&0xf)*{10 ** (nd - 1)}"]      # byte0 low = MSD
+    k = 1
+    for i in range(1, size):
+        terms.append(f"(long long)((bcd[{i}]>>4)&0xf)*{10 ** (nd - 1 - k)}")
         k += 1
-        if i < size - 1:                       # last byte's low nibble is the sign
-            terms.append(f"(__int64)(bcd[{i}]&0xf)*{10 ** (nd - 1 - k)}")
-            k += 1
-    intval = "(" + " + ".join(terms) + ")"
-    sign = f"(((bcd[{size - 1}])&0xf)==13 ? -1 : 1)"
-    return f"{sign}*{intval}/1e{scale}" if scale > 0 else f"{sign}*{intval}"
+        terms.append(f"(long long)(bcd[{i}]&0xf)*{10 ** (nd - 1 - k)}")
+        k += 1
+    return "(" + " + ".join(terms) + ")"
 
 
 def _xml_escape(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _natvis(strings: dict, decimals: dict) -> str:
+def _decimal_display_body(size: int, scale: int) -> str:
+    """The (unsigned) NatVis DisplayString body for a DECIMAL: integer part then
+    each fractional digit separately (avoids float formatting). Sign is prepended
+    by the caller via a Condition. e.g. scale 2: `{mag/100}.{(mag/10)%10}{mag%10}`."""
+    mag = _decimal_mag_expr(size)
+    if scale <= 0:
+        return f"{{{mag}}}"
+    body = f"{{{mag}/{10 ** scale}}}."
+    for j in range(scale):
+        body += f"{{({mag}/{10 ** (scale - 1 - j)})%10}}"
+    return body
+
+
+def _natvis(strings: dict, strrefs: dict, decimals: dict) -> str:
     """Generate the AutoVisualizer XML for the collected STRING/DECIMAL wrappers."""
     L = ['<?xml version="1.0" encoding="utf-8"?>',
          '<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">']
+    # by-value STRING: `,s8` is bounded by the char[n] array (Clarion STRINGs are
+    # space-padded, not NUL-terminated, so the full padded value shows; `[n]s8`
+    # format syntax is rejected by the cppvsdbg evaluator, hence the plain array).
     for n, name in sorted(strings.items()):
-        # [N]s8 = exactly N UTF-8 chars (Clarion STRINGs are fixed-length, space
-        # padded, NOT NUL-terminated) — bounds the read and shows trailing spaces.
         L.append(f'  <Type Name="{name}">')
-        L.append(f'    <DisplayString>{{value,[{n}]s8}}</DisplayString>')
-        L.append(f'    <StringView>value,[{n}]s8</StringView>')
+        L.append('    <DisplayString>{value,s8}</DisplayString>')
+        L.append('    <StringView>value,s8</StringView>')
+        L.append('  </Type>')
+    # by-ref STRING (&STRING locals): the value is a pointer; wrapping it in a
+    # struct means VS shows the struct's DisplayString (no raw address) and the
+    # ->value read stays bounded by the pointee's char[n].
+    for n, name in sorted(strrefs.items()):
+        L.append(f'  <Type Name="{name}">')
+        L.append('    <DisplayString>{_p->value,s8}</DisplayString>')
+        L.append('    <StringView>_p->value,s8</StringView>')
         L.append('  </Type>')
     for (size, scale), name in sorted(decimals.items()):
-        expr = _xml_escape(_decimal_display_expr(size, scale))
+        body = _xml_escape(_decimal_display_body(size, scale))
+        neg = _xml_escape("(bcd[0]>>4)==0xf")
         L.append(f'  <Type Name="{name}">')
-        L.append(f'    <DisplayString>{{{expr}}}</DisplayString>')
+        L.append(f'    <DisplayString Condition="{neg}">-{body}</DisplayString>')
+        L.append(f'    <DisplayString>{body}</DisplayString>')
         L.append('  </Type>')
     L.append('</AutoVisualizer>')
     return "\n".join(L) + "\n"
@@ -262,7 +288,8 @@ def _lower_synth(ir: dict) -> str:
     """Replace STRING/DECIMAL markers throughout the IR with refs to named struct
     wrappers, prepend the wrapper type definitions to ir["types"] (so they precede
     any GROUP that references them), and return the matching NatVis XML."""
-    strings: dict[int, str] = {}       # n -> Clarion_STRING_<n>
+    strings: dict[int, str] = {}       # n -> Clarion_STRING_<n>     (by value)
+    strrefs: dict[int, str] = {}       # n -> Clarion_STRINGREF_<n>  (&STRING)
     decimals: dict[tuple, str] = {}    # (size, scale) -> Clarion_DECIMAL_<s>_<p>
 
     def lower(t):
@@ -272,9 +299,13 @@ def _lower_synth(ir: dict) -> str:
             n = max(int(t["_str"]), 1)
             strings[n] = f"Clarion_STRING_{n}"
             return {"struct": strings[n]}
+        if "_strref" in t:
+            n = max(int(t["_strref"]), 1)
+            strings[n] = f"Clarion_STRING_{n}"          # the pointee, also emitted
+            strrefs[n] = f"Clarion_STRINGREF_{n}"
+            return {"struct": strrefs[n]}
         if "_dec" in t:
-            size, scale = int(t["_dec"][0]), int(t["_dec"][1])
-            size = max(size, 1)
+            size, scale = max(int(t["_dec"][0]), 1), int(t["_dec"][1])
             decimals[(size, scale)] = f"Clarion_DECIMAL_{size}_{scale}"
             return {"struct": decimals[(size, scale)]}
         if "ptr" in t:
@@ -294,17 +325,23 @@ def _lower_synth(ir: dict) -> str:
             for loc in p.get("locals", []):
                 loc["type"] = lower(loc["type"])
 
+    # Emit by-value strings first (the STRINGREF wrappers point at them), so each
+    # referenced struct precedes its user in the prepended type list.
     synth = []
     for n, name in sorted(strings.items()):
         synth.append({"name": name, "kind": "struct", "size": n,
                       "members": [{"name": "value", "offset": 0,
                                    "type": {"array": {"count": n, "elem": {"prim": "char"}}}}]})
+    for n, name in sorted(strrefs.items()):
+        synth.append({"name": name, "kind": "struct", "size": 4,
+                      "members": [{"name": "_p", "offset": 0,
+                                   "type": {"ptr": {"struct": f"Clarion_STRING_{n}"}}}]})
     for (size, scale), name in sorted(decimals.items()):
         synth.append({"name": name, "kind": "struct", "size": size,
                       "members": [{"name": "bcd", "offset": 0,
                                    "type": {"array": {"count": size, "elem": {"prim": "byte"}}}}]})
     ir["types"] = synth + ir["types"]
-    return _natvis(strings, decimals)
+    return _natvis(strings, strrefs, decimals)
 
 
 def build_ir(exe: str, mapf: str, obj: str | None = None,
@@ -400,7 +437,7 @@ def build_ir(exe: str, mapf: str, obj: str | None = None,
             ls = locmap.get(proc["off"] + text_lo)
             if ls:
                 proc["locals"] = [{"name": L.name, "fo": L.frame_off,
-                                   "type": _local_typeref(L.code, L.target, L.size)} for L in ls]
+                                   "type": _local_typeref(L.code, L.target, L.size, L.places)} for L in ls]
 
     # emit the real on-disk source path (from the build FileList) where known,
     # so the debugger can open the source; bare module name otherwise. Also emit
