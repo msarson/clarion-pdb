@@ -384,6 +384,30 @@ def test_e2e_line_resolution():
     shutil.rmtree(out, ignore_errors=True)
 
 
+@test
+def test_e2e_driver():
+    """The single `clarion-pdb <exe>` command: build_ir -> emit -> rsds_patch,
+    one GUID threaded through both, producing a PDB + a bound EXE that resolves."""
+    if not LLVM:
+        raise Skip("LLVM tools not found")
+    if not os.path.isfile(EMIT):
+        raise Skip("clarion-pdb-emit.exe not built")
+    if not (os.path.isfile(EXE) and os.path.isfile(MAP)):
+        raise Skip("samples not found")
+    import clarion_pdb
+    out = tempfile.mkdtemp(prefix="clarionpdb_drv_")
+    pdb = os.path.join(out, "app.pdb")
+    dbg = os.path.join(out, "app.dbg.exe")
+    guid = "{0BADF00D-1234-4567-89AB-CDEF01234567}"
+    clarion_pdb.main([EXE, "--map", MAP, "--obj", OBJ001, "--pdb", pdb,
+                      "--out-exe", dbg, "--guid", guid, "--emitter", EMIT])
+    assert os.path.isfile(pdb) and os.path.isfile(dbg), "driver outputs missing"
+    r = subprocess.run([tool("llvm-symbolizer"), f"--obj={dbg}", hex(0x401480)],
+                       capture_output=True, text=True)
+    assert "ABERROR.CLW:1221" in r.stdout, f"bound exe didn't resolve: {r.stdout!r}"
+    shutil.rmtree(out, ignore_errors=True)
+
+
 # ---- runner -----------------------------------------------------------------
 def main():
     print(f"LLVM bin : {LLVM or '(none — e2e tests will skip)'}")

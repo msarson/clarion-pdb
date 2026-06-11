@@ -7,67 +7,83 @@ proprietary `TSWD` debug info (no CodeView/PDB); this project translates it.
 
 > Full reverse-engineering analysis: **`docs/TestDashboard-DebugInfo-Analysis.md`**
 > Plan, decisions, progress: **`PDB-Generation-Plan.md`**
-> Research: **`docs/research/`**
 
-## Status
+## Status — working end to end (tests 12/12)
 
-**Phase 1 (proof + data extraction) — DONE & tested (6/6).**
-- Reads Clarion's debug data from the linked PE: publics (linker MAP), source
-  lines (TSWD line table, pre-relocated), procedures, and the type/method/VMT
-  info (decoded in the analysis).
-- Emits a PDB via the `llvm-pdbutil yaml2pdb` **spike** and patches an RSDS
-  entry into a copy of the EXE so a debugger binds it.
-- **Proven:** `llvm-symbolizer` resolves function names from a Clarion EXE that
-  had no MS debug info (e.g. `0x4026B4 → VIEWHISTORY@F10ERRORCLASS`). Source
-  lines are correct *in* the PDB (`dump -l` shows `StringTheory.clw:161`).
+From a linked Clarion EXE/DLL (32-bit PE) plus its linker `.MAP`, `clarion-pdb`
+produces a real PDB that **resolves in WinDbg / VS / `llvm-symbolizer`**:
 
-**Known ceiling:** `yaml2pdb` cannot emit DBI **section contributions**, so
-lines/procedures don't *resolve* in a debugger (publics do, via the GSI hash).
-→ Phase 2 swaps the spike for the real LLVM `PDBFileBuilder`, which builds
-contributions automatically. All the *data* is already correct and validated.
+| In the PDB | Source | Verified |
+|---|---|---|
+| **Publics** | linker MAP | `0x4026B4 → VIEWHISTORY@F10ERRORCLASS` |
+| **Procedures** (`S_GPROC32`) | MAP + section contributions | 1,472 |
+| **Source lines** | TSWD `+0x1C` address→line table (module-tagged, 100% `.text`) | `0x401480 → ABERROR.CLW:1221` |
+| **Types** (`LF_STRUCTURE`) | OMF `0xD3` per-module type grammar | GROUP/QUEUE members byte-exact |
+| **Typed globals** (`S_GDATA32`) | TSWD `+0x2C` typed-symbol tree | `COLORMAP` → `COLOR`@0, `TEXT`@4, `TEXTKEY`@29 |
+
+The real PDB writer is LLVM's `PDBFileBuilder` (C++), which emits the DBI
+**section contributions** + TPI hashes that the earlier `yaml2pdb` spike could not —
+so lines and procedures actually *resolve*, not just appear.
+
+## Use
+
+```powershell
+# one command: EXE in -> PDB out + an RSDS-bound copy of the EXE to debug
+python src/clarion_pdb.py path\to\App.exe
+#   --map M       linker .MAP (default: auto-located next to the EXE)
+#   --obj O       a module .obj to mine GROUP/QUEUE types from (optional)
+#   --pdb OUT     output PDB (default: <stem>.pdb beside the EXE)
+#   --out-exe E   RSDS-bound EXE copy (default: <stem>.dbg.exe); --no-patch to skip
+#   --guid G      RSDS GUID (default: freshly generated; threaded to PDB + patch)
+```
+
+`--guid`/`--age` are threaded through both the PDB and the PE patch, so the binary
+always binds to the PDB built with it. Debug the `*.dbg.exe`.
+
+**Dependencies to *use* the tool:** Python 3 and the prebuilt `clarion-pdb-emit.exe`
+(LLVM is statically linked into it — no separate LLVM install). You debug in the
+tools you already have (WinDbg / VS). The LLVM **command-line tools** (`llvm-pdbutil`,
+`llvm-symbolizer`) are **not** used by the tool — only by the test suite to verify
+output. *(Goal: fold the Python front-end + the native emitter into one
+self-contained exe so there are zero deps — see "Remaining".)*
+
+```powershell
+python tests/test_pipeline.py          # regression suite — needs LLVM tools (scoop)
+python src/cdm/ir.py <exe> <map> out.ir.json <obj>   # just the CodeView IR
+```
+
+## Build the emitter (one-time)
+
+The emitter links LLVM **dev libraries** (the scoop LLVM is tools-only); built via
+the vcpkg bundled with Visual Studio:
+
+```powershell
+& "...\VC\vcpkg\vcpkg.exe" install llvm:x64-windows         # heavy, one-time
+cmake -S src/backend -B build/backend -DCMAKE_TOOLCHAIN_FILE=F:/vcpkg/scripts/buildsystems/vcpkg.cmake
+cmake --build build/backend --config Release                 # -> clarion-pdb-emit.exe
+```
 
 ## Layout
 
 ```
 src/
+  clarion_pdb.py         the single-command driver (build_ir -> emit -> rsds_patch)
   omf/omf_reader.py      OMF object reader (records + 0xD3 debug COMENTs)
+  omf/d3_decoder.py      OMF 0xD3 type/member grammar -> structs (GROUP/QUEUE)
   pe/pe_sections.py      PE32 section table + RVA->(seg,off)
   pe/rsds_patch.py       add an RSDS/CodeView debug entry to a PE copy
   map/map_reader.py      linker MAP: by-address publics + segments
-  tswd/tswd_lines.py     decode the TSWD line table ([line][RVA], relocated)
-  cdm/ir.py              CodeView IR (JSON) — the back-end contract
-tests/
-  test_pipeline.py       regression suite (6 tests)
-  gen_publics_pdb.py     v1a generator (publics)
-  gen_lines_pdb.py       v1b generator (+ source lines)
-  gen_full_pdb.py        v3 generator (+ S_GPROC32 procedures)
+  tswd/tswd_lines.py     TSWD +0x1C address->line table (module-tagged)
+  tswd/tswd_symbols.py   TSWD +0x2C typed-symbol tree -> static data globals
+  cdm/ir.py              CodeView IR (JSON) — the front-end/back-end contract
+  backend/pdb_emit.cpp   LLVM PDBFileBuilder emitter (ir.json -> .pdb)
+tests/test_pipeline.py   regression suite (12 tests)
 docs/                    analysis, plan, research
 ```
 
-## Run
+## Remaining
 
-Requires Python 3 and LLVM tools (scoop: `scoop install llvm`; the tools are
-called by full path from `~/scoop/apps/llvm/current/bin`).
-
-```powershell
-# regression tests (data correctness + e2e publics resolution)
-python tests/test_pipeline.py
-
-# produce the CodeView IR for a binary (front-end -> back-end contract)
-python src/cdm/ir.py <exe> <map> out.ir.json
-```
-
-## Phase 2 (next)
-
-Build a small C++ emitter that reads `ir.json` and writes a PDB via LLVM
-`PDBFileBuilder` (the LLD pattern; builds section contributions + TPI hashes).
-Needs LLVM **dev libraries** (scoop's LLVM is tools-only):
-
-```powershell
-# one-time, heavy (multi-hour source build) — using the vcpkg bundled with VS
-& "C:\Program Files\Microsoft Visual Studio\18\Community\VC\vcpkg\vcpkg.exe" install llvm:x64-windows
-```
-
-Then re-run the symbolize tests — lines and procedures are expected to resolve.
-The shipped tool is intended to be a single self-contained exe (LLVM linked in;
-no dependencies for the Clarion developer using it).
+- **Single self-contained exe** (statically bundle the emitter — zero deps for the user).
+- **v4** classes / methods / VMT (`LF_CLASS`, vtables, base classes).
+- **v5** NatVis (DECIMAL / CSTRING / QUEUE display) + signature demangling.
+- Type the procedures (`S_GPROC32.FunctionType`); decode all `.obj`s; recurse nested/DIM'd GROUP fields.

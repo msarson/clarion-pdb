@@ -287,8 +287,8 @@ The child-pointer convention both we and CA-Debugger had left open is solved: a 
 **Remaining (polish, not blockers):**
 1. ~~**v2 types**~~ ✅. ~~**typed globals (`S_GDATA32`)**~~ ✅. ~~**GROUP-global member breakdown**~~ ✅ (above). Next within types: nested-GROUP / DIM'd-record fields (recurse the child tree); cross-type `&`→struct linking; DECIMAL/CSTRING NatVis (v5); class/VMT (v4).
 2. ~~**Extend line coverage**~~ ✅ done — `+0x1C` gives full per-module coverage with exact attribution.
-3. **GUID handling** — make the emitter's RSDS GUID a flag / derive per-build (currently fixed, matches `rsds_patch` default).
-4. **Package** as a single self-contained exe (friction tenet); wire `ir.py` → emitter → `rsds_patch` into one `clarion-pdb <exe>` command. *(line-resolution e2e test now exists.)*
+3. ~~**GUID handling**~~ ✅ — emitter takes `-guid`/`-age`; the `clarion-pdb` driver generates one GUID per build and threads it through the emitter **and** `rsds_patch` so the PE always binds the PDB built with it.
+4. **One command** ✅ — `src/clarion_pdb.py` wires `build_ir → clarion-pdb-emit → rsds_patch` into `clarion-pdb <exe>` (auto-locates the `.MAP`, emits `<stem>.pdb` + a bound `<stem>.dbg.exe`). Tests **12/12** (added `test_e2e_driver`). **Still open:** fold the Python front-end + the native emitter into a *single self-contained exe* (zero deps for the user — the friction tenet); currently needs Python 3 + the prebuilt `clarion-pdb-emit.exe` (LLVM statically linked). The LLVM *command-line tools* are NOT a runtime dep (test-only).
 
 ---
 *Living document — updated as research lands and stages complete.*

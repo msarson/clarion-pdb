@@ -41,6 +41,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+#include <cctype>
 #include <functional>
 #include <map>
 #include <memory>
@@ -56,6 +57,9 @@ namespace {
 
 cl::opt<std::string> IrPath(cl::Positional, cl::Required, cl::desc("<ir.json>"));
 cl::opt<std::string> OutPath("o", cl::Required, cl::desc("<out.pdb>"));
+cl::opt<std::string> GuidOpt("guid", cl::init("{A11C0000-C1A1-40DB-9C1A-000000000001}"),
+                             cl::desc("RSDS GUID; must match the PE patch"));
+cl::opt<unsigned> AgeOpt("age", cl::init(1), cl::desc("PDB age; must match the PE patch"));
 
 [[noreturn]] void fail(const Twine &Msg) {
   errs() << "clarion-pdb-emit: " << Msg << "\n";
@@ -64,6 +68,29 @@ cl::opt<std::string> OutPath("o", cl::Required, cl::desc("<out.pdb>"));
 void must(Error E) {
   if (E)
     fail(toString(std::move(E)));
+}
+
+// Parse "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" into the 16-byte layout Python's
+// uuid.bytes_le produces (Data1/2/3 little-endian, Data4 big-endian) — the exact
+// bytes src/pe/rsds_patch.py writes, so the PDB GUID binds to the patched PE.
+codeview::GUID parseGuid(StringRef S) {
+  uint8_t raw[16] = {0};
+  int n = 0;
+  for (size_t i = 0; i + 1 < S.size() && n < 16;) {
+    char a = S[i], b = S[i + 1];
+    auto isx = [](char c) { return std::isxdigit((unsigned char)c); };
+    if (!isx(a)) { ++i; continue; }            // skip '{', '-', '}'
+    if (!isx(b)) { i += 2; continue; }
+    raw[n++] = (uint8_t)std::stoul(std::string{a, b}, nullptr, 16);
+    i += 2;
+  }
+  if (n != 16)
+    fail("bad --guid (need 32 hex digits): " + S);
+  codeview::GUID G{};
+  const int order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+  for (int i = 0; i < 16; ++i)
+    G.Guid[i] = raw[order[i]];
+  return G;
 }
 
 // ---- IR model (mirrors src/cdm/ir.py) --------------------------------------
@@ -230,14 +257,13 @@ int main(int Argc, char **Argv) {
     cantFail(Builder.getMsfBuilder().addStream(0));
 
   // ---- PDB Info stream ----------------------------------------------------
-  // GUID/age must match the RSDS we patch into the EXE (src/pe/rsds_patch.py).
+  // GUID/age come from flags and MUST match the RSDS the PE patch writes
+  // (src/pe/rsds_patch.py); the clarion-pdb driver passes one GUID to both.
   InfoStreamBuilder &Info = Builder.getInfoBuilder();
   Info.setVersion(PdbImplVC70);
   Info.setHashPDBContentsToGUID(false);
-  Info.setAge(1);
-  // Fixed GUID (mirror rsds_patch default {A11C0000-...-0001}); make this a flag.
-  codeview::GUID Guid = {{0x00, 0x00, 0x1C, 0xA1, 0xA1, 0xC1, 0xDB, 0x40,
-                         0x9C, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
+  Info.setAge(AgeOpt);
+  codeview::GUID Guid = parseGuid(GuidOpt);
   Info.setGuid(Guid);
   Info.setSignature(0);
   Info.addFeature(PdbRaw_FeatureSig::VC140);
@@ -337,7 +363,7 @@ int main(int Argc, char **Argv) {
 
   // ---- DBI stream ---------------------------------------------------------
   DbiStreamBuilder &Dbi = Builder.getDbiBuilder();
-  Dbi.setAge(1);
+  Dbi.setAge(AgeOpt);
   Dbi.setVersionHeader(PdbDbiV70);
   Dbi.setMachineType(I.Machine == "x86" ? PDB_Machine::x86 : PDB_Machine::Amd64);
   Dbi.setFlags(DbiFlags::FlagStrippedMask & 0); // none
