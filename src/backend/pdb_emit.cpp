@@ -401,11 +401,13 @@ int main(int Argc, char **Argv) {
         cantFail(Dbi.addModuleInfo(M.File));
     Mod.setObjFileName(M.File);
 
-    // procedure symbols
+    // procedure symbols. S_GPROC32.End MUST point at the matching S_END's stream
+    // offset — without it the VS engine treats the proc scope as malformed and
+    // names frames from the publics table instead of the proc (local methods then
+    // show the nearest public). Back-patch End to the offset where S_END lands.
     for (const IrProc &P : M.Procs) {
       ProcSym Proc(SymbolRecordKind::GlobalProcSym);
       Proc.Parent = 0;
-      Proc.End = 0;
       Proc.Next = 0;
       Proc.CodeSize = P.Size;
       Proc.DbgStart = 0;
@@ -415,6 +417,12 @@ int main(int Argc, char **Argv) {
       Proc.Segment = P.Seg;
       Proc.Flags = ProcSymFlags::None;
       Proc.Name = P.Name;
+      // S_END goes right after this proc record; its offset = (this proc's
+      // offset) + (this proc's serialized size).
+      uint32_t procOff = Mod.getNextSymbolOffset();
+      CVSymbol Probe = SymbolSerializer::writeOneSymbol(Proc, Alloc,
+                                                        CodeViewContainer::Pdb);
+      Proc.End = procOff + (uint32_t)Probe.length();
       Mod.addSymbol(SymbolSerializer::writeOneSymbol(Proc, Alloc,
                                                      CodeViewContainer::Pdb));
       ScopeEndSym End(SymbolRecordKind::ScopeEndSym);
