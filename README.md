@@ -67,6 +67,40 @@ python tests/test_pipeline.py          # regression suite — needs LLVM tools (
 python src/cdm/ir.py <exe> <map> out.ir.json <obj>   # just the CodeView IR
 ```
 
+## Debug in VS Code
+
+VS Code reads PDBs through the **C/C++ extension** (`ms-vscode.cpptools`) using its
+`cppvsdbg` debugger (the Visual Studio debug engine — Windows only). Generate the PDB
+first (above), then point a launch config at the **RSDS-bound `*.dbg.exe`** — it carries
+the GUID that binds it to the matching PDB:
+
+```jsonc
+// .vscode/launch.json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Clarion app (PDB)",
+      "type": "cppvsdbg",     // requires ms-vscode.cpptools; Windows only
+      "request": "launch",
+      "program": "${workspaceFolder}/App.dbg.exe",   // the RSDS-bound copy
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": false,
+      "symbolSearchPath": "${workspaceFolder}"        // where App.pdb lives
+    }
+  ]
+}
+```
+
+Keep `App.pdb` next to the `.dbg.exe` (or on `symbolSearchPath`). Set breakpoints in
+your `.clw`/`.inc` source and step by Clarion line.
+
+> **Caveat — this is the editor glue still being smoothed out.** Source-line stepping
+> depends on the PDB's file paths matching where your sources sit; if they differ you'll
+> need a source remap (e.g. `sourceFileMap`). Watch/locals display improves with the
+> type and NatVis work tracked under [Remaining](#remaining). For raw stack/line
+> resolution today, WinDbg and `llvm-symbolizer` are the most reliable.
+
 ## Build the emitter (one-time)
 
 The emitter links LLVM **dev libraries** (the scoop LLVM is tools-only); built via
