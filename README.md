@@ -87,3 +87,7 @@ docs/                    analysis, plan, research
 - **v4** classes / methods / VMT (`LF_CLASS`, vtables, base classes).
 - **v5** NatVis (DECIMAL / CSTRING / QUEUE display) + signature demangling.
 - Type the procedures (`S_GPROC32.FunctionType`); decode all `.obj`s; recurse nested/DIM'd GROUP fields.
+
+## License
+
+[MIT](LICENSE) © Mark Sarson
