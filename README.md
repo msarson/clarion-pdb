@@ -8,6 +8,21 @@ proprietary `TSWD` debug info (no CodeView/PDB); this project translates it.
 > Full reverse-engineering analysis: **`docs/TestDashboard-DebugInfo-Analysis.md`**
 > Plan, decisions, progress: **`PDB-Generation-Plan.md`**
 
+## Why this matters
+
+Clarion's debug information is locked to its own debugger. The PDB is the format the
+entire modern Windows toolchain speaks — once a Clarion binary has a valid PDB, that
+toolchain opens up to it: stepping Clarion source in **VS Code** and **Visual Studio**,
+walking call stacks (and **Time-Travel Debugging**) in **WinDbg**, and symbolicating
+crash dumps / ETW traces with the same names and line numbers you wrote.
+
+This repo proves that translation is achievable and already produces PDBs that *resolve*
+in those tools. It's the **foundational piece**: turning "achievable" into a polished,
+push-button experience for any Clarion developer will take more work — packaging the
+emitter into a single zero-dependency exe, fuller type coverage (classes/methods/VMT),
+and editor-debugger glue (a VS Code launch config, source mapping). The hard part —
+producing a PDB the standard tools actually accept — is done; the rest is tooling around it.
+
 ## Status — working end to end (tests 12/12)
 
 From a linked Clarion EXE/DLL (32-bit PE) plus its linker `.MAP`, `clarion-pdb`
